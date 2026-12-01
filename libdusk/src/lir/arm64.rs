@@ -1,11 +1,10 @@
 use std::collections::HashMap;
-use std::assert_matches;
 
 use dusk_proc_macros::display_adapter;
 
 use crate::driver::Driver;
 use crate::lir::cursor::{Cursor, CursorMut};
-use crate::lir::func::{AccessRegistrar, BlockId, Function, InstrId, LirInstr, PhysicalRegister, RegisterClass, StackSlotId, VirtualRegister};
+use crate::lir::func::{OperandRegistrar, BlockId, DefOperand, Function, InstrId, LirInstr, PhysicalRegister, Register, RegisterClass, StackSlotId, UseOperand, VirtualRegister};
 use crate::{mir, ty};
 use crate::mir::cursor::Cursor as _;
 use crate::ty::Type;
@@ -50,75 +49,74 @@ impl Arm64Reg {
     pub const ZERO: PhysicalRegister = PhysicalRegister { num: 32, class: RegisterClass::Int };
 }
 
-#[derive(Copy, Clone)]
-pub struct ArgAssignment {
-    virt: VirtualRegister,
-    phys: PhysicalRegister,
+pub struct ArgOperand {
+    pub src: PhysicalRegister,
+    pub dest: DefOperand,
 }
 
-#[derive(Copy, Clone)]
-pub struct RetAssignment {
-    virt: VirtualRegister,
-    phys: PhysicalRegister,
+pub struct RetOperand {
+    pub src: UseOperand,
+    pub dest: PhysicalRegister,
 }
 
 pub enum Arm64Instr {
-    PseudoArgs(Vec<ArgAssignment>),
-    PseudoRet(Vec<RetAssignment>),
+    PseudoArgs(Vec<ArgOperand>),
+    PseudoRet(Vec<RetOperand>),
 
     PseudoMovImmediate64 {
-        destination: VirtualRegister,
+        dest: DefOperand,
         immediate: u64
     },
     PseudoMovImmediate32 {
-        destination: VirtualRegister,
+        dest: DefOperand,
         immediate: u32,
     },
 
     MovK {
         width: IntWidth,
-        destination: VirtualRegister,
+        src: UseOperand,
+        dest: DefOperand,
         immediate: u16,
         shift: u8,
     },
     MovZ {
         width: IntWidth,
-        destination: VirtualRegister,
+        dest: DefOperand,
         immediate: u16,
         shift: u8,
     },
     MovN {
         width: IntWidth,
-        destination: VirtualRegister,
+        dest: DefOperand,
         immediate: u16,
         shift: u8,
     },
 
     Mov {
         width: IntWidth,
-        source: VirtualRegister,
-        destination: VirtualRegister,
+        src: UseOperand,
+        dest: DefOperand,
     },
 }
 
 impl LirInstr for Arm64Instr {
-    fn register_accesses(&self, registrar: &mut impl AccessRegistrar) {
-        match *self {
-            Arm64Instr::PseudoArgs(ref assignments) => for assignment in assignments {
-                registrar.physical_to_virtual(assignment.phys, assignment.virt);
+    fn register_operands(&mut self, registrar: &mut impl OperandRegistrar) {
+        match self {
+            Arm64Instr::PseudoArgs(assignments) => for assignment in assignments {
+                registrar.add_fixed_def(&mut assignment.dest, assignment.src);
             },
-            Arm64Instr::PseudoRet(ref assignments) => for assignment in assignments {
-                registrar.virtual_to_physical(assignment.virt, assignment.phys);
+            Arm64Instr::PseudoRet(assignments) => for assignment in assignments {
+                registrar.add_fixed_use(&mut assignment.src, assignment.dest);
             },
-            Arm64Instr::PseudoMovImmediate32 { destination, .. } | Arm64Instr::PseudoMovImmediate64 { destination, .. }
-                | Arm64Instr::MovN { destination, .. } | Arm64Instr::MovZ { destination, .. } => registrar.write(destination),
-            Arm64Instr::MovK { destination, .. } => {
-                registrar.read(destination);
-                registrar.write(destination);
+            Arm64Instr::PseudoMovImmediate32 { dest, .. } | Arm64Instr::PseudoMovImmediate64 { dest, .. }
+                | Arm64Instr::MovN { dest, .. } | Arm64Instr::MovZ { dest, .. } => registrar.add_def(dest),
+            Arm64Instr::MovK { src, dest, .. } => {
+                let read = registrar.add_use(src);
+                registrar.add_def_with_reuse(dest, read);
             },
-            Arm64Instr::Mov { destination, source, .. } => {
-                registrar.read(source);
-                registrar.write(destination);
+            Arm64Instr::Mov { src, dest, .. } => {
+                registrar.add_use(src);
+                registrar.add_def(dest);
             },
         }
     }
@@ -140,37 +138,6 @@ impl RegisterAllocator {
             free_registers: caller_saved_registers,
             allocations: HashMap::new(),
         }
-    }
-}
-
-#[derive(Default)]
-struct ConstraintCollector {
-    pins: HashMap<VirtualRegister, PhysicalRegister>,
-}
-
-impl AccessRegistrar for ConstraintCollector {
-    fn physical_to_virtual(&mut self, src: PhysicalRegister, dest: VirtualRegister) {
-        assert!(self.pins.insert(dest, src).is_none());
-    }
-
-    fn virtual_to_physical(&mut self, src: VirtualRegister, dest: PhysicalRegister) {
-        assert!(self.pins.insert(src, dest).is_none());
-    }
-}
-
-impl AccessRegistrar for RegisterAllocator {
-    fn physical_to_virtual(&mut self, src: PhysicalRegister, dest: VirtualRegister) {
-        self.allocations.entry(dest).or_insert(src);
-    }
-    fn virtual_to_physical(&mut self, src: VirtualRegister, dest: PhysicalRegister) {
-        self.allocations.entry(src).or_insert(dest);
-    }
-    fn read(&mut self, reg: VirtualRegister) {
-        assert!(self.allocations.contains_key(&reg));
-    }
-    fn write(&mut self, reg: VirtualRegister) {
-        assert_matches!(reg.class, RegisterClass::Int);
-        self.allocations.entry(reg).or_insert_with(|| self.free_registers.pop().unwrap());
     }
 }
 
@@ -317,30 +284,31 @@ impl Driver {
         new_value
     }
 
-    fn load_scalar_value(&self, b: &mut Builder<'_>, block_id: BlockId, value: Value) -> Option<VirtualRegister> {
+    fn load_scalar_value(&self, b: &mut Builder<'_>, block_id: BlockId, value: Value) -> Option<UseOperand> {
         match value {
             Value::Const(konst) => {
-                let destination = b.func.make_vreg(RegisterClass::Int);
+                let dest = b.func.make_def_operand(RegisterClass::Int);
+                let result = dest.make_use();
                 let instr = match konst {
                     Const::Int32(immediate) => Arm64Instr::PseudoMovImmediate32 {
-                        destination,
+                        dest,
                         immediate,
                     },
                     Const::Int64(immediate) => Arm64Instr::PseudoMovImmediate64 {
-                        destination,
+                        dest,
                         immediate,
                     },
                 };
                 b.func.push_instr(block_id, instr);
-                Some(destination)
+                Some(result)
             },
-            Value::VirtualRegister(reg) => Some(reg),
+            Value::VirtualRegister(reg) => Some(UseOperand::new(reg)),
             Value::Nothing => None,
             _ => todo!(),
         }
     }
 
-    fn load_abi_values(&self, b: &mut Builder<'_>, block_id: BlockId, value: Value) -> Vec<VirtualRegister> {
+    fn load_abi_values(&self, b: &mut Builder<'_>, block_id: BlockId, value: Value) -> Vec<UseOperand> {
         self.load_scalar_value(b, block_id, value).into_iter().collect()
     }
 
@@ -383,56 +351,47 @@ impl Driver {
                 match *terminator {
                     mir::TerminatorKind::Ret(ret_value) => {
                         let ret_value = self.map_value(b, ret_value);
-                        let registers = self.load_abi_values(b, block_id, ret_value);
-                        assert!(registers.len() <= 1, "more than 1 ABI value not implemented");
-                        let mut ret_assignments = Vec::new();
-                        for virt in registers {
-                            let copied_register = b.func.make_vreg(RegisterClass::Int);
-                            b.func.push_instr(block_id, Arm64Instr::Mov { width: IntWidth::W64, source: virt, destination: copied_register });
-                            ret_assignments.push(RetAssignment { virt: copied_register, phys: Arm64Reg::R0 });
+                        let operands = self.load_abi_values(b, block_id, ret_value);
+                        assert!(operands.len() <= 1, "more than 1 ABI value not implemented");
+                        let mut ret_operands = Vec::new();
+                        for &operand in &operands {
+                            let copy = b.func.make_def_operand(RegisterClass::Int);
+                            let copy_result = copy.make_use();
+                            b.func.push_instr(block_id, Arm64Instr::Mov { width: IntWidth::W64, src: operand, dest: copy });
+                            ret_operands.push(RetOperand { src: copy_result, dest: Arm64Reg::R0 });
                         };
 
-                        b.func.push_instr(block_id, Arm64Instr::PseudoRet(ret_assignments));
+                        b.func.push_instr(block_id, Arm64Instr::PseudoRet(ret_operands));
                     },
                     ref terminator => todo!("{:?}", terminator)
                 }
             }
         }
 
-        // Register allocation (very naive edition)
-        let mut constraints = ConstraintCollector::default();
-        let mut cursor = b.func.make_cursor();
-        while let Some(block) = cursor.next_block() {
-            while let Some(instr) = cursor.next_instr() {
-                b.func.instrs[instr].register_accesses(&mut constraints);
-            }
-        }
 
-        let mut register_allocator = RegisterAllocator::new();
-        register_allocator.allocations = constraints.pins;
-        let mut cursor = b.func.make_cursor();
-        while let Some(block) = cursor.next_block() {
-            while let Some(instr) = cursor.next_instr() {
-                b.func.instrs[instr].register_accesses(&mut register_allocator);
-            }
-        }
-        b.func.register_allocations = register_allocator.allocations;
 
         // Replace pseudo-instructions with real instructions
         let mut cursor = b.func.make_cursor_mut();
-        while let Some(block) = cursor.next_block() {
+        while let Some(_block) = cursor.next_block() {
             while let Some(instr) = cursor.next_instr() {
                 match cursor.func.instrs[instr] {
-                    Arm64Instr::PseudoMovImmediate32 { destination, immediate } => {
-                        pseudo_mov(&mut cursor, IntWidth::W32, destination, immediate.into());
+                    Arm64Instr::PseudoMovImmediate32 { ref dest, immediate } => {
+                        let dest = dest.clone();
+                        pseudo_mov(&mut cursor, IntWidth::W32, dest, immediate.into());
                     },
-                    Arm64Instr::PseudoMovImmediate64 { destination, immediate } => {
-                        pseudo_mov(&mut cursor, IntWidth::W64, destination, immediate);
+                    Arm64Instr::PseudoMovImmediate64 { ref dest, immediate } => {
+                        let dest = dest.clone();
+                        pseudo_mov(&mut cursor, IntWidth::W64, dest, immediate);
                     },
                     _ => {},
                 }
             }
         }
+
+        // Register allocation (very naive edition)
+        let _liveness = b.func.liveness();
+
+
     }
 
     pub fn build_lir(&self, mir_func: &mir::Function) -> Function<Arm64Instr> {
@@ -442,16 +401,20 @@ impl Driver {
     }
 
     #[display_adapter]
-    pub fn display_arm64_lir_virt_register(&self, func: &Function<Arm64Instr>, reg: VirtualRegister, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
-        if let Some(&physical_reg) = func.register_allocations.get(&reg) {
-            write!(f, "(%v{} = {})", reg.num, self.display_arm64_lir_phys_register(func, physical_reg, width))
-        } else {
-            write!(f, "%v{}", reg.num)
+    pub fn display_arm64_lir_register(&self, func: &Function<Arm64Instr>, reg: Register, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
+        match reg {
+            Register::Physical(reg) => write!(f, "{}", self.display_arm64_lir_phys_register(func, reg, width)),
+            Register::Virtual(reg) => write!(f, "{}", self.display_arm64_lir_virt_register(func, reg, width)),
         }
     }
 
     #[display_adapter]
-    pub fn display_arm64_lir_phys_register(&self, func: &Function<Arm64Instr>, reg: PhysicalRegister, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
+    pub fn display_arm64_lir_virt_register(&self, _func: &Function<Arm64Instr>, reg: VirtualRegister, _width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
+        write!(f, "%v{}", reg.num)
+    }
+
+    #[display_adapter]
+    pub fn display_arm64_lir_phys_register(&self, _func: &Function<Arm64Instr>, reg: PhysicalRegister, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
         match reg.class {
             RegisterClass::Int => match width.into() {
                 RegisterWidth::W32 => write!(f, "w{}", reg.num),
@@ -465,28 +428,37 @@ impl Driver {
     }
 
     #[display_adapter]
-    pub fn display_arm64_lir_arg_assignment(&self, func: &Function<Arm64Instr>, assignment: ArgAssignment, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
+    pub fn display_arm64_lir_arg_operand(&self, func: &Function<Arm64Instr>, assignment: &ArgOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
         write!(
             f,
-            "{} = {}",
-            self.display_arm64_lir_virt_register(func, assignment.virt, width),
-            self.display_arm64_lir_phys_register(func, assignment.phys, width),
+            "{} [in {}]",
+            self.display_arm64_lir_register(func, assignment.dest.reg(), width),
+            self.display_arm64_lir_phys_register(func, assignment.src, width),
         )
     }
 
     #[display_adapter]
-    pub fn display_arm64_lir_ret_assignment(&self, func: &Function<Arm64Instr>, assignment: RetAssignment, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
+    pub fn display_arm64_lir_ret_operand(&self, func: &Function<Arm64Instr>, assignment: &RetOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
         write!(
             f,
-            "{} = {}",
-            self.display_arm64_lir_phys_register(func, assignment.phys, width),
-            self.display_arm64_lir_virt_register(func, assignment.virt, width),
+            "{} [in {}]",
+            self.display_arm64_lir_register(func, assignment.src.reg(), width),
+            self.display_arm64_lir_phys_register(func, assignment.dest, width),
         )
     }
 
     #[display_adapter]
-    pub fn display_arm64_lir_mov_instr(&self, func: &Function<Arm64Instr>, destination: VirtualRegister, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, immediate: u64, shift: u8, variant: char, f: &mut Formatter) {
-        write!(f, "mov{} {}, #{}", variant, self.display_arm64_lir_virt_register(func, destination, width), immediate)?;
+    pub fn display_arm64_lir_mov_instr_with_src(&self, func: &Function<Arm64Instr>, src: UseOperand, dest: &DefOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, immediate: u64, shift: u8, variant: char, f: &mut Formatter) {
+        write!(f, "mov{} {}, {}, #{}", variant, self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_register(func, src.reg(), width), immediate)?;
+        if shift > 0 {
+            write!(f, ", lsl #{}", shift)?;
+        }
+        Ok(())
+    }
+
+    #[display_adapter]
+    pub fn display_arm64_lir_mov_instr(&self, func: &Function<Arm64Instr>, dest: &DefOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, immediate: u64, shift: u8, variant: char, f: &mut Formatter) {
+        write!(f, "mov{} {}, #{}", variant, self.display_arm64_lir_register(func, dest.reg(), width), immediate)?;
         if shift > 0 {
             write!(f, ", lsl #{}", shift)?;
         }
@@ -501,14 +473,14 @@ impl Driver {
                 if !args.is_empty() {
                     write!(f, " {{")?;
                     let mut first = true;
-                    for &arg in args {
+                    for arg in args {
                         if !first {
                             write!(f, ", ")?;
                         } else {
                             first = false;
                         }
 
-                        write!(f, "{}", self.display_arm64_lir_arg_assignment(func, arg, RegisterWidth::W64))?;
+                        write!(f, "{}", self.display_arm64_lir_arg_operand(func, arg, RegisterWidth::W64))?;
                     }
                     write!(f, " }}")?;
                 }
@@ -516,31 +488,31 @@ impl Driver {
             Arm64Instr::PseudoRet(ref values) => {
                 write!(f, "@ret")?;
                 if values.len() == 1 {
-                    write!(f, " {}", self.display_arm64_lir_ret_assignment(func, values[0], RegisterWidth::W64))?;
+                    write!(f, " {}", self.display_arm64_lir_ret_operand(func, &values[0], RegisterWidth::W64))?;
                 } else if !values.is_empty() {
                     write!(f, " {{ ")?;
                     let mut first = true;
-                    for &value in values {
+                    for value in values {
                         if !first {
                             write!(f, ", ")?;
                         } else {
                             first = false;
                         }
 
-                        write!(f, "{}", self.display_arm64_lir_ret_assignment(func, value, RegisterWidth::W64))?;
+                        write!(f, "{}", self.display_arm64_lir_ret_operand(func, value, RegisterWidth::W64))?;
                     }
                     write!(f, " }}")?;
                 }
             },
-            Arm64Instr::PseudoMovImmediate32 { destination, immediate } => write!(f, "@mov32 {}, #{}", self.display_arm64_lir_virt_register(func, destination, IntWidth::W32), immediate)?,
-            Arm64Instr::PseudoMovImmediate64 { destination, immediate } => write!(f, "@mov64 {}, #{}", self.display_arm64_lir_virt_register(func, destination, IntWidth::W64), immediate)?,
+            Arm64Instr::PseudoMovImmediate32 { ref dest, immediate } => write!(f, "@mov32 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W32), immediate)?,
+            Arm64Instr::PseudoMovImmediate64 { ref dest, immediate } => write!(f, "@mov64 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W64), immediate)?,
 
-            Arm64Instr::MovK { destination, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr(func, destination, width, immediate.into(), shift, 'k'))?,
-            Arm64Instr::MovZ { destination, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr(func, destination, width, immediate.into(), shift, 'z'))?,
-            Arm64Instr::MovN { destination, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr(func, destination, width, immediate.into(), shift, 'n'))?,
+            Arm64Instr::MovK { src, ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr_with_src(func, src, &dest, width, immediate.into(), shift, 'k'))?,
+            Arm64Instr::MovZ { ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr(func, dest, width, immediate.into(), shift, 'z'))?,
+            Arm64Instr::MovN { ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr(func, dest, width, immediate.into(), shift, 'n'))?,
 
-            Arm64Instr::Mov { width, source, destination } => {
-                write!(f, "mov {}, {}", self.display_arm64_lir_virt_register(func, destination, width), self.display_arm64_lir_virt_register(func, source, width))?;
+            Arm64Instr::Mov { width, src, ref dest } => {
+                write!(f, "mov {}, {}", self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_register(func, src.reg(), width))?;
             },
         };
         Ok(())
@@ -548,7 +520,7 @@ impl Driver {
 
     #[display_adapter]
     fn display_lir_block(&self, func: &Function<Arm64Instr>, id: BlockId, f: &mut Formatter) {
-        let block = &func.blocks[id];
+        let _block = &func.blocks[id];
         writeln!(f, "%block{}:", id.index())?;
 
         let mut cursor = func.make_cursor();
@@ -578,7 +550,7 @@ impl Driver {
     }
 }
 
-fn pseudo_mov<'a>(cursor: &mut impl CursorMut<'a, InstrKind=Arm64Instr>, width: IntWidth, destination: VirtualRegister, immediate: u64) {
+fn pseudo_mov<'a>(cursor: &mut CursorMut<'a, Arm64Instr>, width: IntWidth, dest: DefOperand, immediate: u64) {
     let (num_chunks, mask) = match width {
         IntWidth::W32 => (2, u32::MAX.into()),
         IntWidth::W64 => (4, u64::MAX),
@@ -588,7 +560,7 @@ fn pseudo_mov<'a>(cursor: &mut impl CursorMut<'a, InstrKind=Arm64Instr>, width: 
         cursor.insert_instr(
             Arm64Instr::MovZ {
                 width,
-                destination,
+                dest,
                 immediate: 0,
                 shift: 0
             }
@@ -597,7 +569,7 @@ fn pseudo_mov<'a>(cursor: &mut impl CursorMut<'a, InstrKind=Arm64Instr>, width: 
         cursor.insert_instr(
             Arm64Instr::MovN {
                 width,
-                destination,
+                dest,
                 immediate: 0,
                 shift: 0
             }
@@ -619,42 +591,53 @@ fn pseudo_mov<'a>(cursor: &mut impl CursorMut<'a, InstrKind=Arm64Instr>, width: 
         } else {
             0xFFFF
         };
-        let mut filled = false;
+        enum State {
+            Initial(DefOperand),
+            Other(InstrId),
+        }
+        let mut state = State::Initial(dest);
         for i in 0..num_chunks {
             let chunk = (immediate >> (i * 16)) & 0xFFFF;
             if chunk != pattern {
-                if !filled {
-                    if pattern == 0 {
+                let instr = match state {
+                    State::Initial(dest) => {
+                        if pattern == 0 {
+                            cursor.insert_instr(
+                                Arm64Instr::MovZ {
+                                    width,
+                                    dest,
+                                    immediate: chunk.try_into().unwrap(),
+                                    shift: i * 16,
+                                }
+                            )
+                        } else {
+                            let immediate: u16 = chunk.try_into().unwrap();
+                            cursor.insert_instr(
+                                Arm64Instr::MovN {
+                                    width,
+                                    dest,
+                                    immediate: !immediate,
+                                    shift: i * 16,
+                                }
+                            )
+                        }
+                    },
+                    State::Other(prev_instr) => {
+                        let prev_result = cursor.func.make_def_operand(RegisterClass::Int);
+                        let src = prev_result.make_use();
+                        let dest = cursor.func.instrs[prev_instr].replace_single_def(prev_result);
                         cursor.insert_instr(
-                            Arm64Instr::MovZ {
+                            Arm64Instr::MovK {
                                 width,
-                                destination,
+                                src,
+                                dest,
                                 immediate: chunk.try_into().unwrap(),
                                 shift: i * 16,
                             }
-                        );
-                    } else {
-                        let immediate: u16 = chunk.try_into().unwrap();
-                        cursor.insert_instr(
-                            Arm64Instr::MovN {
-                                width,
-                                destination,
-                                immediate: !immediate,
-                                shift: i * 16,
-                            }
-                        );
-                    }
-                    filled = true;
-                } else {
-                    cursor.insert_instr(
-                        Arm64Instr::MovK {
-                            width,
-                            destination,
-                            immediate: chunk.try_into().unwrap(),
-                            shift: i * 16,
-                        }
-                    );
-                }
+                        )
+                    },
+                };
+                state = State::Other(instr);
             }
         }
     }

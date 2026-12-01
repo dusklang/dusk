@@ -1,22 +1,16 @@
-use std::assert_matches;
 
 use crate::backend::Backend;
 use crate::backend::arm64::*;
-use crate::backend::AnyBackend;
-use crate::ast::LegacyIntrinsic;
 use crate::driver::Driver;
 use crate::lir;
 use crate::lir::Function;
-use crate::lir::arm64::ArgAssignment;
+use crate::lir::arm64::ArgOperand;
 use crate::lir::arm64::Arm64Instr;
-use crate::lir::arm64::RetAssignment;
+use crate::lir::arm64::RetOperand;
 use crate::lir::cursor::Cursor as _;
 use crate::lir::func::LirInstr;
-use crate::mir::CallKind;
-use crate::mir::TerminatorKind;
-use crate::mir::ValueKind;
 use crate::mir::cursor::Cursor;
-use crate::mir::{Const, FuncId, InstrKind};
+use crate::mir::FuncId;
 use crate::linker::exe::*;
 use crate::target::{Arch, OperatingSystem};
 
@@ -31,8 +25,8 @@ impl Arm64Backend {
 trait PlatformAbi {
     type Instr: LirInstr;
 
-    fn generate_prologue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[ArgAssignment], code: &mut Arm64Encoder);
-    fn generate_epilogue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[RetAssignment], code: &mut Arm64Encoder);
+    fn generate_prologue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[ArgOperand], code: &mut Arm64Encoder);
+    fn generate_epilogue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[RetOperand], code: &mut Arm64Encoder);
 }
 
 struct MacOSAbi<'exe> {
@@ -44,14 +38,14 @@ struct MacOSAbi<'exe> {
 impl<'exe> PlatformAbi for MacOSAbi<'exe> {
     type Instr = Arm64Instr;
 
-    fn generate_prologue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[ArgAssignment], code: &mut Arm64Encoder) {
+    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _args: &[ArgOperand], code: &mut Arm64Encoder) {
         code.stp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, -16);
         code.sub64_imm(false, Reg::SP, Reg::SP, self.frame_size);
     }
 
-    fn generate_epilogue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, assignments: &[RetAssignment], code: &mut Arm64Encoder) {
+    fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
         // If this is the main function, we should return 0 despite the high-level return type being `void`.
-        if self.is_main && assignments.is_empty() {
+        if self.is_main && operands.is_empty() {
             code.movz32(Reg::R0, 0, 0);
         }
 
@@ -62,7 +56,7 @@ impl<'exe> PlatformAbi for MacOSAbi<'exe> {
 }
 
 impl<'exe> MacOSAbi<'exe> {
-    fn new(d: &Driver, func: &crate::lir::Function<<MacOSAbi<'exe> as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
+    fn new(_d: &Driver, _func: &crate::lir::Function<<MacOSAbi<'exe> as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
         let exe = exe.as_objc_exe().expect("Objective-C features unimplemented for current executable format, but are required on macOS");
         Self {
             exe,
@@ -86,14 +80,14 @@ struct WindowsAbi<'exe> {
 impl<'exe> PlatformAbi for WindowsAbi<'exe> {
     type Instr = Arm64Instr;
 
-    fn generate_prologue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[ArgAssignment], code: &mut Arm64Encoder) {
+    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _args: &[ArgOperand], code: &mut Arm64Encoder) {
         code.stp64(PairAddressMode::PreIndex, Reg::FP, Reg::LR, Reg::SP, -self.frame_size);
         code.mov64(Reg::FP, Reg::SP);
     }
-    fn generate_epilogue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, assignments: &[RetAssignment], code: &mut Arm64Encoder) {
+    fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
         // If this is the main function, we should return 0 despite the high-level return type being `void`.
         if self.is_main {
-            if assignments.is_empty() {
+            if operands.is_empty() {
                 code.movz32(Reg::R0, 0, 0);
             }
             code.load_fixed_up_address(Reg::R16, self.exe.use_imported_symbol(self.exit_process));
@@ -106,7 +100,7 @@ impl<'exe> PlatformAbi for WindowsAbi<'exe> {
 }
 
 impl<'exe> WindowsAbi<'exe> {
-    fn new(d: &Driver, func: &crate::lir::Function<<WindowsAbi as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
+    fn new(_d: &Driver, _func: &crate::lir::Function<<WindowsAbi as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
         let kernel32 = exe.import_dynamic_library("KERNEL32.dll");
         let get_std_handle = exe.import_symbol(kernel32, "GetStdHandle".to_string());
         let write_console = exe.import_symbol(kernel32, "WriteConsoleA".to_string());
@@ -133,14 +127,14 @@ struct LinuxAbi<'exe> {
 impl<'exe> PlatformAbi for LinuxAbi<'exe> {
     type Instr = Arm64Instr;
 
-    fn generate_prologue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[ArgAssignment], code: &mut Arm64Encoder) {
+    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _args: &[ArgOperand], code: &mut Arm64Encoder) {
         code.stp64(PairAddressMode::PreIndex, Reg::R29, Reg::R30, Reg::SP, -16);
         code.mov64(Reg::R29, Reg::SP);
     }
-    fn generate_epilogue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, assignments: &[RetAssignment], code: &mut Arm64Encoder) {
+    fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
         // If this is the main function, we should call exit_group().
         if self.is_main {
-            if assignments.is_empty() {
+            if operands.is_empty() {
                 // exit code
                 code.movz64(Reg::R0, 0, 0);
             }
@@ -157,7 +151,7 @@ impl<'exe> PlatformAbi for LinuxAbi<'exe> {
 }
 
 impl<'exe> LinuxAbi<'exe> {
-    fn new(d: &Driver, func: &crate::lir::Function<<LinuxAbi<'exe> as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
+    fn new(_d: &Driver, _func: &crate::lir::Function<<LinuxAbi<'exe> as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
         Self {
             is_main,
             exe,
@@ -172,7 +166,7 @@ impl Backend for Arm64Backend {
         Arch::Arm64
     }
 
-    fn lower_func(&self, d: &Driver, func_index: FuncId, is_main: bool, exe: &mut dyn Exe) -> Function<Arm64Instr> {
+    fn lower_func(&self, d: &Driver, func_index: FuncId, _is_main: bool, _exe: &mut dyn Exe) -> Function<Arm64Instr> {
         d.build_lir(d.mir.functions[func_index].get().unwrap())
     }
 
@@ -193,35 +187,32 @@ impl Backend for Arm64Backend {
         while let Some(instr) = cursor.next_instr() {
             match func.instrs[instr] {
                 Arm64Instr::PseudoArgs(ref args) => abi.generate_prologue(d, func, args, &mut code),
-                Arm64Instr::PseudoRet(ref assignments) => abi.generate_epilogue(d, func, assignments, &mut code),
-                Arm64Instr::Mov { width, source, destination } => {
-                    let source = func.register_allocations[&source];
-                    let source: RegOrSp = source.try_into().unwrap();
-                    let destination = func.register_allocations[&destination];
+                Arm64Instr::PseudoRet(ref operands) => abi.generate_epilogue(d, func, operands, &mut code),
+                Arm64Instr::Mov { width, src, ref dest } => {
+                    let src = src.reg().as_physical().unwrap();
+                    let src: RegOrSp = src.try_into().unwrap();
                     match width {
-                        lir::arm64::IntWidth::W32 => code.mov32(destination.try_into().unwrap(), source),
-                        lir::arm64::IntWidth::W64 => code.mov64(destination.try_into().unwrap(), source),
+                        lir::arm64::IntWidth::W32 => code.mov32(dest.reg().as_physical().unwrap().try_into().unwrap(), src),
+                        lir::arm64::IntWidth::W64 => code.mov64(dest.reg().as_physical().unwrap().try_into().unwrap(), src),
                     }
                 },
-                Arm64Instr::MovK { width, immediate, shift, destination } => {
-                    let destination = func.register_allocations[&destination];
+                Arm64Instr::MovK { width, immediate, shift, src, ref dest } => {
+                    debug_assert_eq!(src.reg(), dest.reg());
                     match width {
-                        lir::arm64::IntWidth::W32 => code.movk32(destination.try_into().unwrap(), immediate, shift),
-                        lir::arm64::IntWidth::W64 => code.movk64(destination.try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W32 => code.movk32(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W64 => code.movk64(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
                     }
                 },
-                Arm64Instr::MovZ { width, immediate, shift, destination } => {
-                    let destination = func.register_allocations[&destination];
+                Arm64Instr::MovZ { width, immediate, shift, ref dest } => {
                     match width {
-                        lir::arm64::IntWidth::W32 => code.movz32(destination.try_into().unwrap(), immediate, shift),
-                        lir::arm64::IntWidth::W64 => code.movz64(destination.try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W32 => code.movz32(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W64 => code.movz64(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
                     }
                 },
-                Arm64Instr::MovN { width, immediate, shift, destination } => {
-                    let destination = func.register_allocations[&destination];
+                Arm64Instr::MovN { width, immediate, shift, ref dest } => {
                     match width {
-                        lir::arm64::IntWidth::W32 => code.movn32(destination.try_into().unwrap(), immediate, shift),
-                        lir::arm64::IntWidth::W64 => code.movn64(destination.try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W32 => code.movn32(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W64 => code.movn64(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
                     }
                 },
                 Arm64Instr::PseudoMovImmediate32 { .. } | Arm64Instr::PseudoMovImmediate64 { .. } => unreachable!("internal compiler error: pseudo-instruction should have been replaced"),

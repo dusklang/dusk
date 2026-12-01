@@ -1,7 +1,8 @@
 use std::mem;
 
 use crate::linked_list::{LinkedList, LinkedListStorage};
-use crate::lir::func::{Block, BlockId, Function, InstrId, InstrNode, LirInstr};
+use crate::lir;
+use crate::lir::func::{Block, BlockId, DefOperand, Function, InstrId, InstrNode, LirInstr, RegisterClass};
 
 // This pattern is heavily inspired by Cranelift
 pub struct FuncCursor<'func, InstrKind: LirInstr> {
@@ -21,7 +22,7 @@ impl<'func, InstrKind: LirInstr> Clone for FuncCursor<'func, InstrKind> {
 impl<'func, InstrKind: LirInstr> Copy for FuncCursor<'func, InstrKind> {
 }
 
-pub struct FuncCursorMut<'func, InstrKind: LirInstr> {
+pub struct CursorMut<'func, InstrKind: LirInstr> {
     pub func: &'func mut Function<InstrKind>,
     pub position: CursorPosition,
 }
@@ -158,16 +159,6 @@ pub trait Cursor<'func> {
     }
 }
 
-pub trait CursorMut<'func>: Cursor<'func> {
-    fn remove_block(&mut self);
-    fn remove_instr(&mut self);
-
-    fn insert_instr(&mut self, instr: Self::InstrKind) -> InstrId;
-
-    fn replace_instr(&mut self, instr: Self::InstrKind) -> Option<Self::InstrKind>;
-    fn make_cursor_mut<'a>(&'a mut self) -> FuncCursorMut<'a, Self::InstrKind> where 'func: 'a;
-}
-
 impl<'func, InstrKind: LirInstr> Cursor<'func> for FuncCursor<'func, InstrKind> {
     type InstrKind = InstrKind;
 
@@ -199,7 +190,7 @@ impl<'func, InstrKind: LirInstr> Cursor<'func> for FuncCursor<'func, InstrKind> 
     }
 }
 
-impl<'func, InstrKind: LirInstr> Cursor<'func> for FuncCursorMut<'func, InstrKind> {
+impl<'func, InstrKind: LirInstr> Cursor<'func> for CursorMut<'func, InstrKind> {
     type InstrKind = InstrKind;
 
     fn make_cursor<'a>(&'a self) -> FuncCursor<'a, InstrKind> where 'func: 'a {
@@ -231,8 +222,8 @@ impl<'func, InstrKind: LirInstr> Cursor<'func> for FuncCursorMut<'func, InstrKin
     }
 }
 
-impl<'func, InstrKind: LirInstr> CursorMut<'func> for FuncCursorMut<'func, InstrKind> {
-    fn remove_block(&mut self) {
+impl<'func, InstrKind: LirInstr> CursorMut<'func, InstrKind> {
+    pub fn remove_block(&mut self) {
         let block_id = self.cur_block().expect("not currently in a block");
         let prev = self.func.prev_block(block_id);
 
@@ -245,7 +236,7 @@ impl<'func, InstrKind: LirInstr> CursorMut<'func> for FuncCursorMut<'func, Instr
         }
     }
 
-    fn remove_instr(&mut self) {
+    pub fn remove_instr(&mut self) {
         let instr_id = self.cur_instr().expect("not currently on an instruction");
         let prev = self.func.prev_instr(instr_id);
         let block_id = self.cur_block().unwrap();
@@ -257,7 +248,7 @@ impl<'func, InstrKind: LirInstr> CursorMut<'func> for FuncCursorMut<'func, Instr
         };
     }
 
-    fn insert_instr(&mut self, instr: Self::InstrKind) -> InstrId {
+    pub fn insert_instr(&mut self, instr: InstrKind) -> InstrId {
         match self.position {
             CursorPosition::None => panic!("unable to insert instruction outside of a block"),
             CursorPosition::At(next) => self.func.insert_instr_before(self.cur_block().unwrap(), next, instr),
@@ -269,13 +260,13 @@ impl<'func, InstrKind: LirInstr> CursorMut<'func> for FuncCursorMut<'func, Instr
         }
     }
 
-    fn replace_instr(&mut self, instr: InstrKind) -> Option<InstrKind> {
+    pub fn replace_instr(&mut self, instr: InstrKind) -> Option<InstrKind> {
         let instr_id = self.cur_instr()?;
         Some(mem::replace(&mut self.func.instrs[instr_id], instr))
     }
 
-    fn make_cursor_mut<'a>(&'a mut self) -> FuncCursorMut<'a, InstrKind> where 'func: 'a {
-        FuncCursorMut {
+    pub fn make_cursor_mut<'a>(&'a mut self) -> CursorMut<'a, InstrKind> where 'func: 'a {
+        CursorMut {
             func: self.func,
             position: CursorPosition::None,
         }
@@ -290,8 +281,8 @@ impl<InstrKind: LirInstr> Function<InstrKind> {
         }
     }
 
-    pub fn make_cursor_mut(&mut self) -> FuncCursorMut<'_, InstrKind> {
-        FuncCursorMut {
+    pub fn make_cursor_mut(&mut self) -> CursorMut<'_, InstrKind> {
+        CursorMut {
             func: self,
             position: CursorPosition::None,
         }
