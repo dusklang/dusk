@@ -1,4 +1,4 @@
-use std::assert_matches;
+use std::{assert_matches, mem};
 use std::collections::{HashMap, HashSet};
 
 use dusk_proc_macros::display_adapter;
@@ -7,7 +7,8 @@ use crate::driver::Driver;
 use crate::index_counter::IndexCounter;
 use crate::index_vec::IndexVec;
 use crate::lir::cursor::{Cursor, CursorMut};
-use crate::lir::func::{BlockId, DefOperand, Function, InstrId, LirInstr, OperandConstraint, OperandId, OperandKind, OperandPos, OperandRegistrar, PhysicalRegister, Register, RegisterClass, StackSlotId, UseOperand, VirtualRegister};
+use crate::lir::func::{BlockId, DefOperand, Function, InstrId, LirInstr, OperandConstraint, OperandId, OperandKind, OperandPos, OperandRegistrar, PhysicalRegister, Register, RegisterClass, FrameSlotId, UseOperand, VirtualRegister};
+use crate::target::{Arch, OperatingSystem};
 use crate::{mir, ty};
 use crate::mir::cursor::Cursor as _;
 use crate::ty::{FunctionType, Type};
@@ -52,14 +53,31 @@ impl Arm64Reg {
     pub const ZERO: PhysicalRegister = PhysicalRegister { num: 32, class: RegisterClass::Int };
 }
 
+#[derive(Clone)]
 pub struct ArgOperand {
     pub src: PhysicalRegister,
     pub dest: DefOperand,
 }
 
+#[derive(Clone)]
 pub struct RetOperand {
     pub src: UseOperand,
     pub dest: PhysicalRegister,
+}
+
+#[derive(Clone, Copy)]
+pub enum StackLocation {
+    // Slots from this function's stack frame, i.e. sandwiched in between SP and FP, if a frame
+    // pointer is used for this function, or else sandwiched between SP and the caller's frame.
+    FrameSlot {
+        slot: FrameSlotId,
+        offset: u16,
+    },
+    // Slots above this function's stack frame, used by the caller for passing parameters or
+    // receiving return values on the stack.
+    ParamSlot {
+        offset: u16,
+    },
 }
 
 pub enum Arm64Instr {
@@ -75,19 +93,17 @@ pub enum Arm64Instr {
         immediate: u32,
     },
 
-    // ldr {dest}, [sp, {stack_slot + offset}]
-    PseudoLoadStackSlot {
+    // ldr {dest}, [sp, {frame_slot + offset}]
+    PseudoLoadStack {
         width: IntWidth,
         dest: DefOperand,
-        stack_slot: StackSlotId,
-        offset: u16,
+        location: StackLocation,
     },
-    // str {src}, [sp, {stack_slot + offset}]
-    PseudoStoreStackSlot {
+    // str {src}, [sp, {frame_slot + offset}]
+    PseudoStoreStack {
         width: IntWidth,
         src: UseOperand,
-        stack_slot: StackSlotId,
-        offset: u16,
+        location: StackLocation,
     },
 
     MovK {
@@ -127,9 +143,9 @@ impl LirInstr for Arm64Instr {
                 registrar.add_fixed_use(&mut assignment.src, assignment.dest);
             },
             Arm64Instr::PseudoMovImmediate32 { dest, .. } | Arm64Instr::PseudoMovImmediate64 { dest, .. }
-                | Arm64Instr::PseudoLoadStackSlot { dest, .. }
+                | Arm64Instr::PseudoLoadStack { dest, .. }
                 | Arm64Instr::MovN { dest, .. } | Arm64Instr::MovZ { dest, .. } => registrar.add_def(dest),
-            Arm64Instr::PseudoStoreStackSlot { src, .. } => {
+            Arm64Instr::PseudoStoreStack { src, .. } => {
                 registrar.add_use(src);
             },
             Arm64Instr::MovK { src, dest, .. } => {
@@ -177,19 +193,31 @@ enum Value {
     VirtualRegister(VirtualRegister),
     Const(Const),
     StackAddress {
-        slot: StackSlotId,
+        slot: FrameSlotId,
         offset: usize,
         size: usize,
     },
     StackValue {
-        slot: StackSlotId,
+        slot: FrameSlotId,
         offset: usize,
         size: usize,
     },
 }
 
+#[derive(Clone, Copy)]
 enum ParamLowering {
     Register(PhysicalRegister),
+    Stack {
+        // positive offset from SP when the function begins. (e.g., offset=0 here means 16 past FP, if frame pointers are used)
+        offset: usize,
+    },
+}
+
+// Just like ParamLowering, but refers to virtual registers instead of physical registers.
+// Used by the LIR builder to know where to find parameter values which have been assigned virtual registers.
+#[derive(Clone, Copy)]
+enum ParamMapping {
+    Register(VirtualRegister),
     Stack {
         // positive offset from SP when the function begins. (e.g., offset=0 here means 16 past FP, if frame pointers are used)
         offset: usize,
@@ -211,51 +239,80 @@ struct FunctionCallLowering {
     c_variadic_args: Vec<ParamLowering>,
 }
 
-trait PlatformAbi {
-    fn lower_call(&self, d: &Driver, signature: &FunctionType, c_variadic_arg_tys: &[Type]) -> FunctionCallLowering;
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum PlatformAbi {
+    MacOS,
+    Linux,
+    Windows,
+}
 
-    fn lower_signature(&self, d: &Driver, signature: &FunctionType) -> FunctionSignatureLowering {
-        self.lower_call(d, signature, &[]).signature
+#[derive(Default)]
+struct FunctionCallLowerer {
+    ret_value: Vec<RetValueLowering>,
+    params: Vec<ParamLowering>,
+    c_variadic_args: Vec<ParamLowering>,
+    next_gpr: usize,
+    stack_offset: usize,
+}
+
+impl FunctionCallLowerer {
+    fn lower_int_arg(&mut self, abi: PlatformAbi, is_variadic_arg: bool, should_use_gpr_if_available: bool, width: ty::IntWidth) -> ParamLowering {
+        if should_use_gpr_if_available {
+            if self.next_gpr < 8 {
+                let reg = PhysicalRegister { num: self.next_gpr, class: RegisterClass::Int };
+                self.next_gpr += 1;
+                ParamLowering::Register(reg)
+            } else {
+                let size = width.bit_width(Arch::Arm64) / 8;
+                // AAPCS64 requires all arguments passed on the stack to be aligned to
+                // 8 bytes. Apple does the same for variadic arguments, but aligns
+                // non-variadic arguments to their natural alignment instead.
+                let alignment = if abi != PlatformAbi::MacOS || is_variadic_arg {
+                    8
+                } else {
+                    size
+                };
+                self.stack_offset = self.stack_offset.next_multiple_of(alignment);
+                let lowering = ParamLowering::Stack { offset: self.stack_offset };
+                self.stack_offset += size;
+                lowering
+            }
+        } else {
+            let lowering = ParamLowering::Stack { offset: self.stack_offset };
+            self.stack_offset += 8;
+            lowering
+        }
+    }
+
+    fn lower_arg(&mut self, abi: PlatformAbi, is_variadic_arg: bool, param_ty: &Type) {
+        // AAPCS64 puts variadic arguments in registers, just like normal parameters.
+        // Apple puts them on the stack, aligned to 8 bytes.
+        let should_use_gpr_if_available = abi != PlatformAbi::MacOS || !is_variadic_arg;
+        let param = match *param_ty {
+            Type::Int { width, .. } => self.lower_int_arg(abi, is_variadic_arg, should_use_gpr_if_available, width),
+            Type::Pointer(_) => self.lower_int_arg(abi, is_variadic_arg, should_use_gpr_if_available, ty::IntWidth::Pointer),
+            _ => todo!(),
+        };
+
+        if !is_variadic_arg {
+            self.params.push(param);
+        } else {
+            self.c_variadic_args.push(param);
+        }
     }
 }
 
-struct MacOsAbi;
-
-impl PlatformAbi for MacOsAbi {
-    fn lower_call(&self, d: &Driver, signature: &FunctionType, c_variadic_arg_tys: &[Type]) -> FunctionCallLowering {
-        let mut params = Vec::new();
-        let mut ret_value = Vec::new();
-        let mut c_variadic_args = Vec::new();
-        let mut next_gpr = 0usize;
-        let mut stack_offset = 0usize;
+impl PlatformAbi {
+    fn lower_call(self, signature: &FunctionType, c_variadic_arg_tys: &[Type]) -> FunctionCallLowering {
+        let mut lowerer = FunctionCallLowerer::default();
         for (i, param_ty) in signature.param_tys.iter().chain(c_variadic_arg_tys).enumerate() {
-            let param = match param_ty {
-                Type::Int { .. } | Type::Pointer(_) => {
-                    if i < signature.param_tys.len() {
-                        // TODO: pass additional non-variadic arguments on the stack
-                        assert!(next_gpr < 8);
-                        let reg = PhysicalRegister { num: next_gpr, class: RegisterClass::Int };
-                        next_gpr += 1;
-                        ParamLowering::Register(reg)
-                    } else {
-                        let lowering = ParamLowering::Stack { offset: stack_offset };
-                        stack_offset += 8;
-                        lowering
-                    }
-                },
-                _ => todo!(),
-            };
-
-            if i < signature.param_tys.len() {
-                params.push(param);
-            } else {
-                c_variadic_args.push(param);
-            }
+            let is_variadic = i >= signature.param_tys.len();
+            lowerer.lower_arg(self, is_variadic, param_ty);
         }
 
         match *signature.return_ty {
             Type::Int { .. } | Type::Pointer(_) => {
-                ret_value.push(RetValueLowering::Register(Arm64Reg::R8))
+                lowerer.ret_value.push(RetValueLowering::Register(Arm64Reg::R8))
             },
             Type::Void => {},
             _ => todo!(),
@@ -263,11 +320,15 @@ impl PlatformAbi for MacOsAbi {
 
         FunctionCallLowering {
             signature: FunctionSignatureLowering {
-                params,
-                ret_value,
+                params: lowerer.params,
+                ret_value: lowerer.ret_value,
             },
-            c_variadic_args,
+            c_variadic_args: lowerer.c_variadic_args,
         }
+    }
+
+    fn lower_signature(self, signature: &FunctionType) -> FunctionSignatureLowering {
+        self.lower_call(signature, &[]).signature
     }
 }
 
@@ -276,17 +337,29 @@ pub struct Builder<'mir> {
     func: Function<Arm64Instr>,
     block_map: HashMap<mir::BlockId, BlockId>,
     value_map: HashMap<mir::ValueId, Value>,
+    sig_lowering: FunctionSignatureLowering,
+    param_mappings: Vec<ParamMapping>,
 }
 
 impl<'mir> Builder<'mir> {
-    pub fn new(mir_func: &'mir mir::Function) -> Self {
+    pub fn new(mir_func: &'mir mir::Function, os: OperatingSystem) -> Self {
         let mut func = Function::new();
         func.name = mir_func.name;
+
+        let abi = match os {
+            OperatingSystem::Android | OperatingSystem::Linux => PlatformAbi::Linux,
+            OperatingSystem::MacOS => PlatformAbi::MacOS,
+            OperatingSystem::Windows => PlatformAbi::Windows,
+        };
+        let sig_lowering = abi.lower_signature(&mir_func.ty);
+
         Self {
             mir_func,
             func,
             block_map: Default::default(),
             value_map: Default::default(),
+            sig_lowering,
+            param_mappings: Default::default(),
         }
     }
 }
@@ -304,7 +377,7 @@ impl Driver {
                     mir::InstrKind::Alloca(ref ty) => {
                         let size = self.size_of(ty);
                         let align = self.align_of(ty);
-                        let slot = b.func.push_stack_slot(size, align);
+                        let slot = b.func.push_frame_slot(size, align);
                         Value::StackAddress { slot, offset: 0, size }
                     },
                     mir::InstrKind::Const(ref konst) => {
@@ -363,6 +436,13 @@ impl Driver {
                     _ => todo!(),
                 }
             },
+            mir::ValueKind::Parameter { block, index } => {
+                assert_eq!(block, b.mir_func.entry_block, "basic block parameters are not yet implemented");
+                match b.param_mappings[index] {
+                    ParamMapping::Register(reg) => Value::VirtualRegister(reg),
+                    ParamMapping::Stack { .. } => todo!(),
+                }
+            },
             _ => todo!(),
         };
 
@@ -410,17 +490,56 @@ impl Driver {
             }
         }
 
-        // Start iteration over
+        assert!(b.param_mappings.is_empty());
+        let mut param_operands = Vec::new();
+        let mut param_stack_copies = Vec::new();
+        for (ty, &lowering) in b.mir_func.ty.param_tys.iter().zip(&b.sig_lowering.params) {
+            match lowering {
+                ParamLowering::Register(src) => {
+                    let dest = b.func.make_def_operand(src.class);
+                    b.param_mappings.push(ParamMapping::Register(dest.reg().as_virtual().unwrap()));
+                    param_operands.push(ArgOperand { src, dest });
+                },
+                ParamLowering::Stack { offset } => {
+                    let mapping = match ty {
+                        Type::Int { width: ty::IntWidth::Pointer | ty::IntWidth::W64 | ty::IntWidth::W32 | ty::IntWidth::W16 | ty::IntWidth::W8, .. } => {
+                            let dest = b.func.make_def_operand(RegisterClass::Int);
+                            let mapping = ParamMapping::Register(dest.reg().as_virtual().unwrap());
+                            param_stack_copies.push((dest, offset));
+                            mapping
+                        },
+                        _ => ParamMapping::Stack { offset }
+                    };
+                    b.param_mappings.push(mapping);
+                },
+            }
+        }
+        let mut param_operands = Some(param_operands);
+        let mut param_stack_copies = Some(param_stack_copies);
+
+        // Lower MIR instructions to LIR ones
         cursor.position = mir::cursor::CursorPosition::None;
         while let Some(mir_block_id) = cursor.next_block() {
             let block_id = b.block_map[&mir_block_id];
             if mir_block_id == b.mir_func.entry_block {
-                let block = &b.mir_func.blocks[mir_block_id];
-                let args = Vec::new();
-                for &_param in &block.params {
-                    todo!("functions with parameters");
+                let param_operands = mem::take(&mut param_operands)
+                    .expect("internal compiler error: no parameter list found. Is there more than one MIR entry block?");
+                b.func.push_instr(block_id, Arm64Instr::PseudoArgs(param_operands));
+
+                let param_stack_copies = mem::take(&mut param_stack_copies)
+                    .expect("internal compiler error: no param stack copies list found.");
+                for (dest, offset) in param_stack_copies {
+                    b.func.push_instr(
+                        block_id,
+                        Arm64Instr::PseudoLoadStack {
+                            width: IntWidth::W64,
+                            dest,
+                            location: StackLocation::ParamSlot {
+                                offset: offset.try_into().unwrap()
+                            }
+                        }
+                    );
                 }
-                b.func.push_instr(block_id, Arm64Instr::PseudoArgs(args));
             }
 
             while let Some(mir_instr_id) = cursor.next_instr() {
@@ -540,7 +659,7 @@ impl Driver {
         }
 
         let mut cursor = b.func.make_cursor_mut();
-        let mut stack_map = HashMap::<VirtualRegister, StackSlotId>::new();
+        let mut stack_map = HashMap::<VirtualRegister, FrameSlotId>::new();
         while let Some(_block) = cursor.next_block() {
             while let Some(instr) = cursor.next_instr() {
                 let mut collector = OperandCollector::default();
@@ -565,15 +684,28 @@ impl Driver {
                     };
                     assignments.push_at(operand_id, assignment);
 
-                    let stack_slot = *stack_map.entry(operand.reg).or_insert_with(|| {
-                        cursor.func.push_stack_slot(8, 8)
+                    let slot = *stack_map.entry(operand.reg).or_insert_with(|| {
+                        cursor.func.push_frame_slot(8, 8)
                     });
+                    let location = StackLocation::FrameSlot { slot, offset: 0 };
                     match operand.kind {
                         OperandKind::Def => {
-                            cursor.insert_instr_after_cur(Arm64Instr::PseudoStoreStackSlot { width: IntWidth::W64, src: UseOperand::new(assignment), stack_slot, offset: 0 });
+                            cursor.insert_instr_after_cur(
+                                Arm64Instr::PseudoStoreStack {
+                                    width: IntWidth::W64,
+                                    src: UseOperand::new(assignment),
+                                    location,
+                                }
+                            );
                         },
                         OperandKind::Use => {
-                            cursor.insert_instr_before_cur(Arm64Instr::PseudoLoadStackSlot { width: IntWidth::W64, dest: DefOperand::from_physical(assignment), stack_slot, offset: 0 });
+                            cursor.insert_instr_before_cur(
+                                Arm64Instr::PseudoLoadStack {
+                                    width: IntWidth::W64,
+                                    dest: DefOperand::from_physical(assignment),
+                                    location,
+                                }
+                            );
                         },
                     }
                 }
@@ -588,7 +720,7 @@ impl Driver {
     }
 
     pub fn build_lir(&self, mir_func: &mir::Function) -> Function<Arm64Instr> {
-        let mut b = Builder::new(mir_func);
+        let mut b = Builder::new(mir_func, self.os);
         self.build_arm64_lir(&mut b);
         b.func
     }
@@ -621,23 +753,31 @@ impl Driver {
     }
 
     #[display_adapter]
+    fn display_arm64_lir_reg_pair(&self, func: &Function<Arm64Instr>, reg: Register, phys_reg: PhysicalRegister, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
+        if reg == Register::Physical(phys_reg) {
+            write!(
+                f,
+                "{}",
+                self.display_arm64_lir_register(func, reg, width),
+            )
+        } else {
+            write!(
+                f,
+                "{} [in {}]",
+                self.display_arm64_lir_register(func, reg, width),
+                self.display_arm64_lir_phys_register(func, phys_reg, width),
+            )
+        }
+    }
+
+    #[display_adapter]
     pub fn display_arm64_lir_arg_operand(&self, func: &Function<Arm64Instr>, assignment: &ArgOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
-        write!(
-            f,
-            "{} [in {}]",
-            self.display_arm64_lir_register(func, assignment.dest.reg(), width),
-            self.display_arm64_lir_phys_register(func, assignment.src, width),
-        )
+        write!(f, "{}", self.display_arm64_lir_reg_pair(func, assignment.dest.reg(), assignment.src, width))
     }
 
     #[display_adapter]
     pub fn display_arm64_lir_ret_operand(&self, func: &Function<Arm64Instr>, assignment: &RetOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
-        write!(
-            f,
-            "{} [in {}]",
-            self.display_arm64_lir_register(func, assignment.src.reg(), width),
-            self.display_arm64_lir_phys_register(func, assignment.dest, width),
-        )
+        write!(f, "{}", self.display_arm64_lir_reg_pair(func, assignment.src.reg(), assignment.dest, width))
     }
 
     #[display_adapter]
@@ -659,12 +799,28 @@ impl Driver {
     }
 
     #[display_adapter]
+    pub fn display_arm64_lir_stack_location(&self, location: StackLocation, f: &mut Formatter) {
+        match location {
+            StackLocation::FrameSlot { slot, offset } => {
+                write!(f, "%ss{}", slot.index())?;
+                if offset != 0 {
+                    write!(f, " + #{}", offset)?;
+                }
+            },
+            StackLocation::ParamSlot { offset } => {
+                write!(f, "caller-params + {}", offset)?;
+            },
+        }
+        Ok(())
+    }
+
+    #[display_adapter]
     pub fn display_arm64_lir_instr(&self, func: &Function<Arm64Instr>, instr_id: InstrId, f: &mut Formatter) {
         match func.instrs[instr_id] {
             Arm64Instr::PseudoArgs(ref args) => {
                 write!(f, "@args")?;
                 if !args.is_empty() {
-                    write!(f, " {{")?;
+                    write!(f, " {{ ")?;
                     let mut first = true;
                     for arg in args {
                         if !first {
@@ -699,19 +855,11 @@ impl Driver {
             },
             Arm64Instr::PseudoMovImmediate32 { ref dest, immediate } => write!(f, "@mov32 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W32), immediate)?,
             Arm64Instr::PseudoMovImmediate64 { ref dest, immediate } => write!(f, "@mov64 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W64), immediate)?,
-            Arm64Instr::PseudoLoadStackSlot { width, ref dest, stack_slot, offset } => {
-                write!(f, "@ldr {}, [sp, %ss{}", self.display_arm64_lir_register(func, dest.reg(), width), stack_slot.index())?;
-                if offset != 0 {
-                    write!(f, " + #{}", offset)?;
-                }
-                write!(f, "]")?;
+            Arm64Instr::PseudoLoadStack { width, ref dest, location } => {
+                write!(f, "@ldr {}, [sp, {}]", self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_stack_location(location))?;
             },
-            Arm64Instr::PseudoStoreStackSlot { width, src, stack_slot, offset } => {
-                write!(f, "@str {}, [sp, %ss{}", self.display_arm64_lir_register(func, src.reg(), width), stack_slot.index())?;
-                if offset != 0 {
-                    write!(f, " + #{}", offset)?;
-                }
-                write!(f, "]")?;
+            Arm64Instr::PseudoStoreStack { width, src, location } => {
+                write!(f, "@str {}, [sp, {}]", self.display_arm64_lir_register(func, src.reg(), width), self.display_arm64_lir_stack_location(location))?;
             },
 
             Arm64Instr::MovK { src, ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr_with_src(func, src, &dest, width, immediate.into(), shift, 'k'))?,

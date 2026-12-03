@@ -1,8 +1,7 @@
 use std::mem;
 
 use crate::linked_list::{LinkedList, LinkedListStorage};
-use crate::lir;
-use crate::lir::func::{Block, BlockId, DefOperand, Function, InstrId, InstrNode, LirInstr, RegisterClass};
+use crate::lir::func::{Block, BlockId, Function, InstrId, InstrNode, LirInstr};
 
 // This pattern is heavily inspired by Cranelift
 pub struct FuncCursor<'func, InstrKind: LirInstr> {

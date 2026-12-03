@@ -1964,7 +1964,16 @@ impl Driver {
         for (block_id, block) in func.make_cursor().blocks_iter_enumerated() {
             for (param_index, &param) in block.params.iter().enumerate() {
                 let param_value = &func.values[param];
-                assert_eq!(param_value.kind, ValueKind::Parameter { block: block_id, index: param_index }, "internal compiler error: parameter value is not a parameter");
+                let ValueKind::Parameter { block: stored_block_id, index: stored_index } = param_value.kind else {
+                    panic!("internal compiler error: parameter value is not a parameter");
+                };
+                assert_eq!(stored_block_id, block_id, "internal compiler error: stored block index of block parameter #{} does not match its actual block index", param_index);
+                assert_eq!(stored_index, param_index, "internal compiler error: index of block parameter #{} does not match its actual index", param_index);
+
+                if block_id == func.entry_block {
+                    let func_param_ty = &func.ty.param_tys[param_index];
+                    assert_eq!(&param_value.ty, func_param_ty, "internal compiler error: entry block parameter #{} type '{:?}' does not match function's parameter type '{:?}' at same position", param_index, param_value.ty, func_param_ty);
+                }
             }
         }
 

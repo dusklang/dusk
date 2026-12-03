@@ -23,6 +23,10 @@
 //     }
 // }
 
+fn identity(a: usize, b: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize): usize {
+    a
+}
+
 fn return_int(): usize {
     7
 }

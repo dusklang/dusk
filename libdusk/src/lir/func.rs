@@ -14,7 +14,7 @@ use crate::linked_list::{LinkedList, LinkedListHead, LinkedListStorage};
 define_index_type!(pub struct FuncId = u32;);
 define_index_type!(pub struct BlockId = u32;);
 define_index_type!(pub struct InstrId = u32;);
-define_index_type!(pub struct StackSlotId = u32;);
+define_index_type!(pub struct FrameSlotId = u32;);
 define_index_type!(pub struct OperandId = u32;);
 
 define_index_type!(pub struct AccessPositionId = u32;);
@@ -25,12 +25,12 @@ pub struct Function<InstrKind: LirInstr> {
     pub instrs: IndexVec<InstrId, InstrKind>,
     pub instr_nodes: LinkedListStorage<InstrId, InstrNode>,
     pub entry_block: Option<BlockId>,
-    pub stack_slots: IndexVec<StackSlotId, StackSlot>,
+    pub frame_slots: IndexVec<FrameSlotId, FrameSlot>,
     pub vreg_counter: usize,
     pub is_leaf_function: bool,
 }
 
-pub struct StackSlot {
+pub struct FrameSlot {
     pub size: usize,
     pub align: usize,
 }
@@ -53,7 +53,7 @@ impl<InstrKind: LirInstr> Function<InstrKind> {
             instrs: IndexVec::new(),
             instr_nodes: LinkedListStorage::new(),
             entry_block: None,
-            stack_slots: IndexVec::new(),
+            frame_slots: IndexVec::new(),
             vreg_counter: 0,
             is_leaf_function: false,
         }
@@ -109,9 +109,9 @@ impl<InstrKind: LirInstr> Function<InstrKind> {
         id
     }
 
-    pub fn push_stack_slot(&mut self, size: usize, align: usize) -> StackSlotId {
-        self.stack_slots.push(
-            StackSlot {
+    pub fn push_frame_slot(&mut self, size: usize, align: usize) -> FrameSlotId {
+        self.frame_slots.push(
+            FrameSlot {
                 size,
                 align,
             }
