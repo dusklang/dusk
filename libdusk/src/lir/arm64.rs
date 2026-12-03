@@ -8,7 +8,7 @@ use crate::index_counter::IndexCounter;
 use crate::index_vec::IndexVec;
 use crate::lir::cursor::{Cursor, CursorMut};
 use crate::lir::func::{BlockId, DefOperand, Function, InstrId, LirInstr, OperandConstraint, OperandId, OperandKind, OperandPos, OperandRegistrar, PhysicalRegister, Register, RegisterClass, FrameSlotId, UseOperand, VirtualRegister};
-use crate::target::{Arch, OperatingSystem};
+use crate::target::OperatingSystem;
 use crate::{mir, ty};
 use crate::mir::cursor::Cursor as _;
 use crate::ty::{FunctionType, Type};
@@ -95,13 +95,14 @@ pub enum Arm64Instr {
 
     // ldr {dest}, [sp, {frame_slot + offset}]
     PseudoLoadStack {
-        width: IntWidth,
+        size: DataSize,
+        is_signed: bool,
         dest: DefOperand,
         location: StackLocation,
     },
     // str {src}, [sp, {frame_slot + offset}]
     PseudoStoreStack {
-        width: IntWidth,
+        size: DataSize,
         src: UseOperand,
         location: StackLocation,
     },
@@ -187,6 +188,49 @@ pub enum Const {
     Int64(u64),
 }
 
+// Caution: don't reorder the variants here; the numeric value is used by the arm64 encoder as instruction bits.
+#[repr(u32)]
+#[derive(Copy, Clone)]
+pub enum DataSize {
+    Bits8,
+    Bits16,
+    Bits32,
+    Bits64,
+}
+
+impl From<ty::IntWidth> for DataSize {
+    fn from(value: ty::IntWidth) -> Self {
+        match value {
+            ty::IntWidth::W64 | ty::IntWidth::Pointer => DataSize::Bits64,
+            ty::IntWidth::W32 => DataSize::Bits32,
+            ty::IntWidth::W16 => DataSize::Bits16,
+            ty::IntWidth::W8  => DataSize::Bits8,
+        }
+    }
+}
+
+impl DataSize {
+    fn int_width(self) -> IntWidth {
+        match self {
+            DataSize::Bits64 => IntWidth::W64,
+            DataSize::Bits32 | DataSize::Bits16 | DataSize::Bits8 => IntWidth::W32,
+        }
+    }
+
+    fn bit_width(self) -> usize {
+        self.num_bytes() * 8
+    }
+
+    fn num_bytes(self) -> usize {
+        match self {
+            DataSize::Bits8 => 1,
+            DataSize::Bits16 => 2,
+            DataSize::Bits32 => 4,
+            DataSize::Bits64 => 8,
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 enum Value {
     Nothing,
@@ -256,41 +300,41 @@ struct FunctionCallLowerer {
 }
 
 impl FunctionCallLowerer {
-    fn lower_int_arg(&mut self, abi: PlatformAbi, is_variadic_arg: bool, should_use_gpr_if_available: bool, width: ty::IntWidth) -> ParamLowering {
-        if should_use_gpr_if_available {
-            if self.next_gpr < 8 {
-                let reg = PhysicalRegister { num: self.next_gpr, class: RegisterClass::Int };
-                self.next_gpr += 1;
-                ParamLowering::Register(reg)
-            } else {
-                let size = width.bit_width(Arch::Arm64) / 8;
-                // AAPCS64 requires all arguments passed on the stack to be aligned to
-                // 8 bytes. Apple does the same for variadic arguments, but aligns
-                // non-variadic arguments to their natural alignment instead.
-                let alignment = if abi != PlatformAbi::MacOS || is_variadic_arg {
-                    8
-                } else {
-                    size
-                };
-                self.stack_offset = self.stack_offset.next_multiple_of(alignment);
-                let lowering = ParamLowering::Stack { offset: self.stack_offset };
-                self.stack_offset += size;
-                lowering
-            }
-        } else {
+    fn lower_int_arg(&mut self, abi: PlatformAbi, is_variadic_arg: bool, size: DataSize) -> ParamLowering {
+        // AAPCS64 puts variadic arguments in registers, just like normal parameters.
+        // Apple puts them on the stack, aligned to 8 bytes.
+        if abi == PlatformAbi::MacOS && is_variadic_arg {
+            self.stack_offset = self.stack_offset.next_multiple_of(8);
             let lowering = ParamLowering::Stack { offset: self.stack_offset };
             self.stack_offset += 8;
+            lowering
+        } else if self.next_gpr < 8 {
+            let reg = PhysicalRegister { num: self.next_gpr, class: RegisterClass::Int };
+            self.next_gpr += 1;
+            ParamLowering::Register(reg)
+        } else {
+            let num_bytes = size.num_bytes();
+            // AAPCS64 requires all arguments passed on the stack to be aligned to
+            // 8 bytes. Apple does the same for variadic arguments, but aligns
+            // non-variadic arguments to their natural alignment instead.
+            let alignment = if abi == PlatformAbi::MacOS {
+                num_bytes
+            } else {
+                8
+            };
+            self.stack_offset = self.stack_offset.next_multiple_of(alignment);
+            let lowering = ParamLowering::Stack { offset: self.stack_offset };
+            self.stack_offset += num_bytes;
             lowering
         }
     }
 
     fn lower_arg(&mut self, abi: PlatformAbi, is_variadic_arg: bool, param_ty: &Type) {
-        // AAPCS64 puts variadic arguments in registers, just like normal parameters.
-        // Apple puts them on the stack, aligned to 8 bytes.
-        let should_use_gpr_if_available = abi != PlatformAbi::MacOS || !is_variadic_arg;
         let param = match *param_ty {
-            Type::Int { width, .. } => self.lower_int_arg(abi, is_variadic_arg, should_use_gpr_if_available, width),
-            Type::Pointer(_) => self.lower_int_arg(abi, is_variadic_arg, should_use_gpr_if_available, ty::IntWidth::Pointer),
+            Type::Int { width, .. } => {
+                self.lower_int_arg(abi, is_variadic_arg, width.into())
+            },
+            Type::Pointer(_) => self.lower_int_arg(abi, is_variadic_arg, DataSize::Bits64),
             _ => todo!(),
         };
 
@@ -300,6 +344,14 @@ impl FunctionCallLowerer {
             self.c_variadic_args.push(param);
         }
     }
+}
+
+// Copy from param passed in stack, to virtual register
+struct ParamStackCopy {
+    size: DataSize,
+    is_signed: bool,
+    src_offset: usize,
+    dest: DefOperand,
 }
 
 impl PlatformAbi {
@@ -312,7 +364,7 @@ impl PlatformAbi {
 
         match *signature.return_ty {
             Type::Int { .. } | Type::Pointer(_) => {
-                lowerer.ret_value.push(RetValueLowering::Register(Arm64Reg::R8))
+                lowerer.ret_value.push(RetValueLowering::Register(Arm64Reg::R0))
             },
             Type::Void => {},
             _ => todo!(),
@@ -501,11 +553,26 @@ impl Driver {
                     param_operands.push(ArgOperand { src, dest });
                 },
                 ParamLowering::Stack { offset } => {
-                    let mapping = match ty {
-                        Type::Int { width: ty::IntWidth::Pointer | ty::IntWidth::W64 | ty::IntWidth::W32 | ty::IntWidth::W16 | ty::IntWidth::W8, .. } => {
-                            let dest = b.func.make_def_operand(RegisterClass::Int);
-                            let mapping = ParamMapping::Register(dest.reg().as_virtual().unwrap());
-                            param_stack_copies.push((dest, offset));
+                    fn map_int_stack_param(func: &mut Function<Arm64Instr>, size: DataSize, is_signed: bool, src_offset: usize) -> (ParamMapping, ParamStackCopy) {
+                        let dest = func.make_def_operand(RegisterClass::Int);
+                        let mapping = ParamMapping::Register(dest.reg().as_virtual().unwrap());
+                        let copy = ParamStackCopy {
+                            size,
+                            is_signed,
+                            src_offset,
+                            dest,
+                        };
+                        (mapping, copy)
+                    }
+                    let mapping = match *ty {
+                        Type::Int { width, is_signed } => {
+                            let (mapping, copy) = map_int_stack_param(&mut b.func, width.into(), is_signed, offset);
+                            param_stack_copies.push(copy);
+                            mapping
+                        },
+                        Type::Pointer(_) => {
+                            let (mapping, copy) = map_int_stack_param(&mut b.func, DataSize::Bits64, false, offset);
+                            param_stack_copies.push(copy);
                             mapping
                         },
                         _ => ParamMapping::Stack { offset }
@@ -528,14 +595,15 @@ impl Driver {
 
                 let param_stack_copies = mem::take(&mut param_stack_copies)
                     .expect("internal compiler error: no param stack copies list found.");
-                for (dest, offset) in param_stack_copies {
+                for copy in param_stack_copies {
                     b.func.push_instr(
                         block_id,
                         Arm64Instr::PseudoLoadStack {
-                            width: IntWidth::W64,
-                            dest,
+                            size: copy.size,
+                            is_signed: copy.is_signed,
+                            dest: copy.dest,
                             location: StackLocation::ParamSlot {
-                                offset: offset.try_into().unwrap()
+                                offset: copy.src_offset.try_into().unwrap()
                             }
                         }
                     );
@@ -692,7 +760,7 @@ impl Driver {
                         OperandKind::Def => {
                             cursor.insert_instr_after_cur(
                                 Arm64Instr::PseudoStoreStack {
-                                    width: IntWidth::W64,
+                                    size: DataSize::Bits64,
                                     src: UseOperand::new(assignment),
                                     location,
                                 }
@@ -701,7 +769,8 @@ impl Driver {
                         OperandKind::Use => {
                             cursor.insert_instr_before_cur(
                                 Arm64Instr::PseudoLoadStack {
-                                    width: IntWidth::W64,
+                                    size: DataSize::Bits64,
+                                    is_signed: false,
                                     dest: DefOperand::from_physical(assignment),
                                     location,
                                 }
@@ -855,11 +924,16 @@ impl Driver {
             },
             Arm64Instr::PseudoMovImmediate32 { ref dest, immediate } => write!(f, "@mov32 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W32), immediate)?,
             Arm64Instr::PseudoMovImmediate64 { ref dest, immediate } => write!(f, "@mov64 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W64), immediate)?,
-            Arm64Instr::PseudoLoadStack { width, ref dest, location } => {
-                write!(f, "@ldr {}, [sp, {}]", self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_stack_location(location))?;
+            Arm64Instr::PseudoLoadStack { size, is_signed, ref dest, location } => {
+                let s = if is_signed {
+                    "s"
+                } else {
+                    ""
+                };
+                write!(f, "@ldr{}{} {}, [sp, {}]", s, size.bit_width(), self.display_arm64_lir_register(func, dest.reg(), IntWidth::W64), self.display_arm64_lir_stack_location(location))?;
             },
-            Arm64Instr::PseudoStoreStack { width, src, location } => {
-                write!(f, "@str {}, [sp, {}]", self.display_arm64_lir_register(func, src.reg(), width), self.display_arm64_lir_stack_location(location))?;
+            Arm64Instr::PseudoStoreStack { size, src, location } => {
+                write!(f, "@str{} {}, [sp, {}]", size.bit_width(), self.display_arm64_lir_register(func, src.reg(), size.int_width()), self.display_arm64_lir_stack_location(location))?;
             },
 
             Arm64Instr::MovK { src, ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr_with_src(func, src, &dest, width, immediate.into(), shift, 'k'))?,
