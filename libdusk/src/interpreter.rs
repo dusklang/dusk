@@ -17,6 +17,8 @@ use paste::paste;
 use num_bigint::{BigInt, Sign};
 use crate::display_adapter;
 use crate::index_vec::{IndexVec, range_iter};
+#[allow(unused)]
+use crate::util::{nearest_multiple_of_16, nearest_multiple_of_8};
 
 use crate::interpreter::driver_rpc::DriverRpc;
 use crate::target::Arch;
@@ -745,12 +747,6 @@ extern "C" fn interp_ffi_entry_point(func: u32, params: *const *const (), return
     }
 }
 
-// Thank you, Hagen von Eitzen: https://math.stackexchange.com/a/291494
-#[cfg(any(windows, all(target_os="macos", target_arch="aarch64")))]
-fn nearest_multiple_of_16(val: i32) -> i32 { ((val - 1) | 15) + 1 }
-#[cfg(windows)]
-fn nearest_multiple_of_8(val: i32) -> i32 { ((val - 1) | 7) + 1 }
-
 impl Driver {
     pub fn value_to_const(&self, val: Value, ty: Type) -> Const {
         match ty {
@@ -1239,7 +1235,7 @@ impl Driver {
     fn generate_thunk(&self, func: &ExternFunction, func_address: i64, arg_tys: &[Type]) -> region::Allocation {
         let mut thunk = Arm64Encoder::new();
 
-        let mut needed_stack_space = 32u16; // args (8+8), fp (8), lr (8)
+        let mut needed_stack_space = 32u16; // args (8 + 8), fp (8), lr (8)
         if func.ty.has_c_variadic_param {
             for ty in &arg_tys[func.ty.param_tys.len()..] {
                 match ty {

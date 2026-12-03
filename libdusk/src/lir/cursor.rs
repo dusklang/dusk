@@ -248,7 +248,7 @@ impl<'func, InstrKind: LirInstr> CursorMut<'func, InstrKind> {
         };
     }
 
-    pub fn insert_instr(&mut self, instr: InstrKind) -> InstrId {
+    pub fn insert_instr_before_cur(&mut self, instr: InstrKind) -> InstrId {
         match self.position {
             CursorPosition::None => panic!("unable to insert instruction outside of a block"),
             CursorPosition::At(next) => self.func.insert_instr_before(self.cur_block().unwrap(), next, instr),
@@ -257,6 +257,28 @@ impl<'func, InstrKind: LirInstr> CursorMut<'func, InstrKind> {
                 self.func.push_instr(block, instr)
             },
             CursorPosition::After(block) => self.func.push_instr(block, instr),
+        }
+    }
+
+    pub fn insert_instr_after_cur(&mut self, instr: InstrKind) -> InstrId {
+        match self.position {
+            CursorPosition::None => panic!("unable to insert instruction outside of a block"),
+            CursorPosition::At(prev) => {
+                let id = self.func.insert_instr_after(self.cur_block().unwrap(), prev, instr);
+                self.position = CursorPosition::At(id);
+                id
+            },
+            CursorPosition::Before(block) => {
+                if let Some(first) = self.func.blocks[block].instrs.first() {
+                    self.func.insert_instr_before(block, first, instr)
+                } else {
+                    self.func.push_instr(block, instr)
+                }
+            },
+            CursorPosition::After(block) => {
+                assert!(self.peek_next_instr().is_none(), "unable to insert instruction after the end of a non-empty block");
+                self.func.push_instr(block, instr)
+            }
         }
     }
 

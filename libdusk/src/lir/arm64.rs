@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use std::assert_matches;
+use std::collections::{HashMap, HashSet};
 
 use dusk_proc_macros::display_adapter;
 
 use crate::driver::Driver;
+use crate::index_counter::IndexCounter;
+use crate::index_vec::IndexVec;
 use crate::lir::cursor::{Cursor, CursorMut};
-use crate::lir::func::{OperandRegistrar, BlockId, DefOperand, Function, InstrId, LirInstr, PhysicalRegister, Register, RegisterClass, StackSlotId, UseOperand, VirtualRegister};
+use crate::lir::func::{BlockId, DefOperand, Function, InstrId, LirInstr, OperandConstraint, OperandId, OperandKind, OperandPos, OperandRegistrar, PhysicalRegister, Register, RegisterClass, StackSlotId, UseOperand, VirtualRegister};
 use crate::{mir, ty};
 use crate::mir::cursor::Cursor as _;
 use crate::ty::Type;
@@ -72,6 +75,21 @@ pub enum Arm64Instr {
         immediate: u32,
     },
 
+    // ldr {dest}, [sp, {stack_slot + offset}]
+    PseudoLoadStackSlot {
+        width: IntWidth,
+        dest: DefOperand,
+        stack_slot: StackSlotId,
+        offset: u16,
+    },
+    // str {src}, [sp, {stack_slot + offset}]
+    PseudoStoreStackSlot {
+        width: IntWidth,
+        src: UseOperand,
+        stack_slot: StackSlotId,
+        offset: u16,
+    },
+
     MovK {
         width: IntWidth,
         src: UseOperand,
@@ -109,7 +127,11 @@ impl LirInstr for Arm64Instr {
                 registrar.add_fixed_use(&mut assignment.src, assignment.dest);
             },
             Arm64Instr::PseudoMovImmediate32 { dest, .. } | Arm64Instr::PseudoMovImmediate64 { dest, .. }
+                | Arm64Instr::PseudoLoadStackSlot { dest, .. }
                 | Arm64Instr::MovN { dest, .. } | Arm64Instr::MovZ { dest, .. } => registrar.add_def(dest),
+            Arm64Instr::PseudoStoreStackSlot { src, .. } => {
+                registrar.add_use(src);
+            },
             Arm64Instr::MovK { src, dest, .. } => {
                 let read = registrar.add_use(src);
                 registrar.add_def_with_reuse(dest, read);
@@ -118,25 +140,6 @@ impl LirInstr for Arm64Instr {
                 registrar.add_use(src);
                 registrar.add_def(dest);
             },
-        }
-    }
-}
-
-struct RegisterAllocator {
-    free_registers: Vec<PhysicalRegister>,
-    allocations: HashMap<VirtualRegister, PhysicalRegister>,
-}
-
-impl RegisterAllocator {
-    fn new() -> Self {
-        let mut caller_saved_registers = Vec::new();
-        for num in 9..=15 {
-            caller_saved_registers.push(PhysicalRegister { num, class: RegisterClass::Int });
-        }
-
-        Self {
-            free_registers: caller_saved_registers,
-            allocations: HashMap::new(),
         }
     }
 }
@@ -368,8 +371,6 @@ impl Driver {
             }
         }
 
-
-
         // Replace pseudo-instructions with real instructions
         let mut cursor = b.func.make_cursor_mut();
         while let Some(_block) = cursor.next_block() {
@@ -389,9 +390,118 @@ impl Driver {
         }
 
         // Register allocation (very naive edition)
-        let _liveness = b.func.liveness();
+        // let liveness = b.func.liveness();
+        struct Operand {
+            reg: VirtualRegister,
+            kind: OperandKind,
+            constraint: OperandConstraint,
+            pos: OperandPos,
+        }
 
+        #[derive(Default)]
+        struct OperandCollector {
+            operands: IndexVec<OperandId, Operand>,
+        }
 
+        impl OperandRegistrar for OperandCollector {
+            fn add_operand(&mut self, operand: &mut Register, kind: OperandKind, constraint: OperandConstraint, pos: OperandPos) -> OperandId {
+                // Validate operand
+                if let OperandConstraint::Reuse(operand_id) = constraint {
+                    assert!(operand_id.index() < self.operands.len(), "invalid reuse operand ID");
+                    assert_matches!((self.operands[operand_id].pos, pos), (OperandPos::Early, OperandPos::Late), "operand can't be reused from same or later position");
+                }
+
+                self.operands.push(
+                    Operand {
+                        reg: operand.as_virtual().expect("operands must be virtual registers before register allocation"),
+                        kind,
+                        constraint,
+                        pos,
+                    }
+                )
+            }
+        }
+
+        #[derive(Default)]
+        struct OperandAssigner {
+            operands: IndexCounter<OperandId>,
+            assignments: IndexVec<OperandId, PhysicalRegister>,
+            early_assignments: HashSet<PhysicalRegister>,
+            late_assignments: HashSet<PhysicalRegister>,
+        }
+
+        impl OperandRegistrar for OperandAssigner {
+            fn add_operand(&mut self, operand: &mut Register, _kind: OperandKind, constraint: OperandConstraint, pos: OperandPos) -> OperandId {
+                let next_idx = self.operands.next_idx();
+                let assignment = self.assignments[next_idx];
+
+                let assignment_set = match pos {
+                    OperandPos::Early => &mut self.early_assignments,
+                    OperandPos::Late => &mut self.late_assignments,
+                };
+                if !assignment_set.insert(assignment) {
+                    panic!("same physical register cannot be assigned to more than one operand at the same position");
+                }
+
+                // Validate assignment for this operand
+                match constraint {
+                    OperandConstraint::FixedReg(fixed) => assert_eq!(assignment, fixed),
+                    OperandConstraint::Reuse(reused_operand) => assert_eq!(assignment, self.assignments[reused_operand]),
+                    OperandConstraint::Reg | OperandConstraint::StackAllowed => {},
+                }
+
+                *operand = Register::Physical(assignment);
+
+                next_idx
+            }
+        }
+
+        let mut cursor = b.func.make_cursor_mut();
+        let mut stack_map = HashMap::<VirtualRegister, StackSlotId>::new();
+        while let Some(_block) = cursor.next_block() {
+            while let Some(instr) = cursor.next_instr() {
+                let mut collector = OperandCollector::default();
+                cursor.func.instrs[instr].register_operands(&mut collector);
+
+                let mut free_registers: Vec<_> = (9..=15).rev()
+                    .map(|num| PhysicalRegister { num, class: RegisterClass::Int })
+                    .collect();
+
+                let mut assignments = IndexVec::<OperandId, PhysicalRegister>::new();
+                for (operand_id, operand) in collector.operands.iter_enumerated() {
+                    let assignment = match operand.constraint {
+                        OperandConstraint::FixedReg(physical_register) => {
+                            physical_register
+                        },
+                        OperandConstraint::Reg | OperandConstraint::StackAllowed => {
+                            free_registers.pop().unwrap()
+                        },
+                        OperandConstraint::Reuse(operand_id) => {
+                            assignments[operand_id]
+                        },
+                    };
+                    assignments.push_at(operand_id, assignment);
+
+                    let stack_slot = *stack_map.entry(operand.reg).or_insert_with(|| {
+                        cursor.func.push_stack_slot(8, 8)
+                    });
+                    match operand.kind {
+                        OperandKind::Def => {
+                            cursor.insert_instr_after_cur(Arm64Instr::PseudoStoreStackSlot { width: IntWidth::W64, src: UseOperand::new(assignment), stack_slot, offset: 0 });
+                        },
+                        OperandKind::Use => {
+                            cursor.insert_instr_before_cur(Arm64Instr::PseudoLoadStackSlot { width: IntWidth::W64, dest: DefOperand::from_physical(assignment), stack_slot, offset: 0 });
+                        },
+                    }
+                }
+
+                let mut assigner = OperandAssigner {
+                    assignments,
+                    ..Default::default()
+                };
+                cursor.func.instrs[instr].register_operands(&mut assigner);
+            }
+        }
     }
 
     pub fn build_lir(&self, mir_func: &mir::Function) -> Function<Arm64Instr> {
@@ -506,6 +616,20 @@ impl Driver {
             },
             Arm64Instr::PseudoMovImmediate32 { ref dest, immediate } => write!(f, "@mov32 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W32), immediate)?,
             Arm64Instr::PseudoMovImmediate64 { ref dest, immediate } => write!(f, "@mov64 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W64), immediate)?,
+            Arm64Instr::PseudoLoadStackSlot { width, ref dest, stack_slot, offset } => {
+                write!(f, "@ldr {}, [sp, %ss{}", self.display_arm64_lir_register(func, dest.reg(), width), stack_slot.index())?;
+                if offset != 0 {
+                    write!(f, " + #{}", offset)?;
+                }
+                write!(f, "]")?;
+            },
+            Arm64Instr::PseudoStoreStackSlot { width, src, stack_slot, offset } => {
+                write!(f, "@str {}, [sp, %ss{}", self.display_arm64_lir_register(func, src.reg(), width), stack_slot.index())?;
+                if offset != 0 {
+                    write!(f, " + #{}", offset)?;
+                }
+                write!(f, "]")?;
+            },
 
             Arm64Instr::MovK { src, ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr_with_src(func, src, &dest, width, immediate.into(), shift, 'k'))?,
             Arm64Instr::MovZ { ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr(func, dest, width, immediate.into(), shift, 'z'))?,
@@ -557,7 +681,7 @@ fn pseudo_mov<'a>(cursor: &mut CursorMut<'a, Arm64Instr>, width: IntWidth, dest:
     };
     debug_assert!(immediate <= mask);
     if immediate == 0 {
-        cursor.insert_instr(
+        cursor.insert_instr_before_cur(
             Arm64Instr::MovZ {
                 width,
                 dest,
@@ -566,7 +690,7 @@ fn pseudo_mov<'a>(cursor: &mut CursorMut<'a, Arm64Instr>, width: IntWidth, dest:
             }
         );
     } else if immediate == mask {
-        cursor.insert_instr(
+        cursor.insert_instr_before_cur(
             Arm64Instr::MovN {
                 width,
                 dest,
@@ -602,7 +726,7 @@ fn pseudo_mov<'a>(cursor: &mut CursorMut<'a, Arm64Instr>, width: IntWidth, dest:
                 let instr = match state {
                     State::Initial(dest) => {
                         if pattern == 0 {
-                            cursor.insert_instr(
+                            cursor.insert_instr_before_cur(
                                 Arm64Instr::MovZ {
                                     width,
                                     dest,
@@ -612,7 +736,7 @@ fn pseudo_mov<'a>(cursor: &mut CursorMut<'a, Arm64Instr>, width: IntWidth, dest:
                             )
                         } else {
                             let immediate: u16 = chunk.try_into().unwrap();
-                            cursor.insert_instr(
+                            cursor.insert_instr_before_cur(
                                 Arm64Instr::MovN {
                                     width,
                                     dest,
@@ -626,7 +750,7 @@ fn pseudo_mov<'a>(cursor: &mut CursorMut<'a, Arm64Instr>, width: IntWidth, dest:
                         let prev_result = cursor.func.make_def_operand(RegisterClass::Int);
                         let src = prev_result.make_use();
                         let dest = cursor.func.instrs[prev_instr].replace_single_def(prev_result);
-                        cursor.insert_instr(
+                        cursor.insert_instr_before_cur(
                             Arm64Instr::MovK {
                                 width,
                                 src,

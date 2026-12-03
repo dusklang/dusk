@@ -38,5 +38,6 @@ mod autopop;
 mod tbd_parser;
 mod zip;
 mod linked_list;
+mod util;
 
 use display_adapter::display_adapter;

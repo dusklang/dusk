@@ -2,6 +2,7 @@
 use crate::backend::Backend;
 use crate::backend::arm64::*;
 use crate::driver::Driver;
+use crate::index_vec::IndexVec;
 use crate::lir;
 use crate::lir::Function;
 use crate::lir::arm64::ArgOperand;
@@ -9,10 +10,12 @@ use crate::lir::arm64::Arm64Instr;
 use crate::lir::arm64::RetOperand;
 use crate::lir::cursor::Cursor as _;
 use crate::lir::func::LirInstr;
+use crate::lir::func::StackSlotId;
 use crate::mir::cursor::Cursor;
 use crate::mir::FuncId;
 use crate::linker::exe::*;
 use crate::target::{Arch, OperatingSystem};
+use crate::util::nearest_multiple_of_16;
 
 pub struct Arm64Backend;
 
@@ -27,20 +30,51 @@ trait PlatformAbi {
 
     fn generate_prologue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[ArgOperand], code: &mut Arm64Encoder);
     fn generate_epilogue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[RetOperand], code: &mut Arm64Encoder);
+
+    fn generate_stack_load(&mut self, width: lir::arm64::IntWidth, dest: Reg, stack_slot: StackSlotId, offset: u16, code: &mut Arm64Encoder);
+    fn generate_stack_store(&mut self, width: lir::arm64::IntWidth, src: Reg, stack_slot: StackSlotId, offset: u16, code: &mut Arm64Encoder);
 }
 
 struct MacOSAbi<'exe> {
     exe: &'exe mut dyn ObjCExe,
     is_main: bool,
-    frame_size: u16,
+    frame_size: usize,
+    // The offset of each stack slot from sp, after subtracting frame_size from it in the prologue.
+    stack_layout: IndexVec<StackSlotId, usize>
+}
+
+impl<'exe> MacOSAbi<'exe> {
+    fn new(_d: &Driver, func: &crate::lir::Function<<MacOSAbi<'exe> as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
+        let exe = exe.as_objc_exe().expect("Objective-C features unimplemented for current executable format, but are required on macOS");
+
+        // Layout each stack slot in terms of how far away it is from the top of our frame. i.e.
+        // if the first slot's size and alignment is 4 bytes, it will go in fp - 4 (or equivalently,
+        // sp + frame_size - 4)
+        let mut stack_layout = IndexVec::<StackSlotId, usize>::new();
+        let mut frame_size = 0usize;
+
+        for (slot_id, slot) in func.stack_slots.iter_enumerated() {
+            frame_size = frame_size.next_multiple_of(slot.align) + slot.size;
+            stack_layout.push_at(slot_id, frame_size);
+        }
+        frame_size = frame_size.next_multiple_of(16);
+
+        Self {
+            exe,
+            frame_size,
+            is_main,
+            stack_layout,
+        }
+    }
 }
 
 impl<'exe> PlatformAbi for MacOSAbi<'exe> {
     type Instr = Arm64Instr;
 
     fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _args: &[ArgOperand], code: &mut Arm64Encoder) {
-        code.stp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, -16);
-        code.sub64_imm(false, Reg::SP, Reg::SP, self.frame_size);
+        code.sub64_imm(false, Reg::SP, Reg::SP, (self.frame_size + 16).try_into().unwrap());
+        code.stp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, self.frame_size.try_into().unwrap());
+        code.add64_imm(false, Reg::FP, Reg::SP, self.frame_size.try_into().unwrap());
     }
 
     fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
@@ -49,19 +83,25 @@ impl<'exe> PlatformAbi for MacOSAbi<'exe> {
             code.movz32(Reg::R0, 0, 0);
         }
 
-        code.add64_imm(false, Reg::SP, Reg::SP, self.frame_size);
-        code.ldp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, -16);
+        code.ldp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, self.frame_size.try_into().unwrap());
+        code.add64_imm(false, Reg::SP, Reg::SP, (self.frame_size + 16).try_into().unwrap());
         code.ret(Reg::LR);
     }
-}
 
-impl<'exe> MacOSAbi<'exe> {
-    fn new(_d: &Driver, _func: &crate::lir::Function<<MacOSAbi<'exe> as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
-        let exe = exe.as_objc_exe().expect("Objective-C features unimplemented for current executable format, but are required on macOS");
-        Self {
-            exe,
-            frame_size: 16,
-            is_main,
+    fn generate_stack_load(&mut self, width: lir::arm64::IntWidth, dest: Reg, stack_slot: StackSlotId, offset: u16, code: &mut Arm64Encoder) {
+        let sp_offset: usize = self.frame_size - self.stack_layout[stack_slot] + usize::from(offset);
+        match width {
+            lir::arm64::IntWidth::W32 => code.ldr32(dest, Reg::SP, sp_offset.try_into().unwrap()),
+            lir::arm64::IntWidth::W64 => code.ldr64(dest, Reg::SP, sp_offset.try_into().unwrap()),
+        }
+    }
+
+    fn generate_stack_store(&mut self, width: lir::arm64::IntWidth, src: Reg, stack_slot: StackSlotId, offset: u16, code: &mut Arm64Encoder) {
+        let sp_offset: usize = self.frame_size - self.stack_layout[stack_slot] + usize::from(offset);
+
+        match width {
+            lir::arm64::IntWidth::W32 => code.str32(src, Reg::SP, sp_offset.try_into().unwrap()),
+            lir::arm64::IntWidth::W64 => code.str64(src, Reg::SP, sp_offset.try_into().unwrap()),
         }
     }
 }
@@ -96,6 +136,14 @@ impl<'exe> PlatformAbi for WindowsAbi<'exe> {
 
         code.ldp64(PairAddressMode::PostIndex, Reg::FP, Reg::LR, Reg::SP, self.frame_size);
         code.ret(Reg::LR);
+    }
+
+    fn generate_stack_load(&mut self, _width: lir::arm64::IntWidth, _dest: Reg, _stack_slot: StackSlotId, _offset: u16, _code: &mut Arm64Encoder) {
+        todo!();
+    }
+
+    fn generate_stack_store(&mut self, _width: lir::arm64::IntWidth, _src: Reg, _stack_slot: StackSlotId, _offset: u16, _code: &mut Arm64Encoder) {
+        todo!();
     }
 }
 
@@ -147,6 +195,14 @@ impl<'exe> PlatformAbi for LinuxAbi<'exe> {
 
         code.ldp64(PairAddressMode::PostIndex, Reg::R29, Reg::R30, Reg::SP, 16);
         code.ret(Reg::LR);
+    }
+
+    fn generate_stack_load(&mut self, _width: lir::arm64::IntWidth, _dest: Reg, _stack_slot: StackSlotId, _offset: u16, _code: &mut Arm64Encoder) {
+        todo!();
+    }
+
+    fn generate_stack_store(&mut self, _width: lir::arm64::IntWidth, _src: Reg, _stack_slot: StackSlotId, _offset: u16, _code: &mut Arm64Encoder) {
+        todo!();
     }
 }
 
@@ -215,7 +271,13 @@ impl Backend for Arm64Backend {
                         lir::arm64::IntWidth::W64 => code.movn64(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
                     }
                 },
-                Arm64Instr::PseudoMovImmediate32 { .. } | Arm64Instr::PseudoMovImmediate64 { .. } => unreachable!("internal compiler error: pseudo-instruction should have been replaced"),
+                Arm64Instr::PseudoLoadStackSlot { width, ref dest, stack_slot, offset } => {
+                    abi.generate_stack_load(width, dest.reg().as_physical().unwrap().try_into().unwrap(), stack_slot, offset, &mut code);
+                },
+                Arm64Instr::PseudoStoreStackSlot { width, src, stack_slot, offset } => {
+                    abi.generate_stack_store(width, src.reg().as_physical().unwrap().try_into().unwrap(), stack_slot, offset, &mut code);
+                },
+                Arm64Instr::PseudoMovImmediate32 { .. } | Arm64Instr::PseudoMovImmediate64 { .. } => unreachable!("internal compiler error: this pseudo-instruction should have been replaced"),
             }
         }
 

@@ -293,7 +293,7 @@ pub struct VirtualRegister {
     pub class: RegisterClass,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PhysicalRegister {
     pub num: usize,
     pub class: RegisterClass,
@@ -354,6 +354,12 @@ pub struct DefOperand {
 }
 
 impl DefOperand {
+    pub fn from_physical(reg: PhysicalRegister) -> Self {
+        Self {
+            reg: Register::Physical(reg),
+        }
+    }
+
     pub fn make_use(&self) -> UseOperand {
         UseOperand { reg: self.reg }
     }
@@ -366,11 +372,13 @@ pub struct Block {
     pub instrs: LinkedListHead<InstrId>,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub enum OperandKind {
     Use,
     Def,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub enum OperandConstraint {
     Reg,
     FixedReg(PhysicalRegister),
@@ -378,6 +386,7 @@ pub enum OperandConstraint {
     StackAllowed,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub enum OperandPos {
     Early,
     Late,
