@@ -27,6 +27,7 @@ pub struct Function<InstrKind: LirInstr> {
     pub entry_block: Option<BlockId>,
     pub stack_slots: IndexVec<StackSlotId, StackSlot>,
     pub vreg_counter: usize,
+    pub is_leaf_function: bool,
 }
 
 pub struct StackSlot {
@@ -54,6 +55,7 @@ impl<InstrKind: LirInstr> Function<InstrKind> {
             entry_block: None,
             stack_slots: IndexVec::new(),
             vreg_counter: 0,
+            is_leaf_function: false,
         }
     }
 

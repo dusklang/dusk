@@ -10,7 +10,7 @@ use crate::lir::cursor::{Cursor, CursorMut};
 use crate::lir::func::{BlockId, DefOperand, Function, InstrId, LirInstr, OperandConstraint, OperandId, OperandKind, OperandPos, OperandRegistrar, PhysicalRegister, Register, RegisterClass, StackSlotId, UseOperand, VirtualRegister};
 use crate::{mir, ty};
 use crate::mir::cursor::Cursor as _;
-use crate::ty::Type;
+use crate::ty::{FunctionType, Type};
 
 pub enum Arm64Reg {}
 
@@ -186,6 +186,89 @@ enum Value {
         offset: usize,
         size: usize,
     },
+}
+
+enum ParamLowering {
+    Register(PhysicalRegister),
+    Stack {
+        // positive offset from SP when the function begins. (e.g., offset=0 here means 16 past FP, if frame pointers are used)
+        offset: usize,
+    },
+}
+
+enum RetValueLowering {
+    Register(PhysicalRegister),
+    ByReference(PhysicalRegister),
+}
+
+struct FunctionSignatureLowering {
+    params: Vec<ParamLowering>,
+    ret_value: Vec<RetValueLowering>,
+}
+
+struct FunctionCallLowering {
+    signature: FunctionSignatureLowering,
+    c_variadic_args: Vec<ParamLowering>,
+}
+
+trait PlatformAbi {
+    fn lower_call(&self, d: &Driver, signature: &FunctionType, c_variadic_arg_tys: &[Type]) -> FunctionCallLowering;
+
+    fn lower_signature(&self, d: &Driver, signature: &FunctionType) -> FunctionSignatureLowering {
+        self.lower_call(d, signature, &[]).signature
+    }
+}
+
+struct MacOsAbi;
+
+impl PlatformAbi for MacOsAbi {
+    fn lower_call(&self, d: &Driver, signature: &FunctionType, c_variadic_arg_tys: &[Type]) -> FunctionCallLowering {
+        let mut params = Vec::new();
+        let mut ret_value = Vec::new();
+        let mut c_variadic_args = Vec::new();
+        let mut next_gpr = 0usize;
+        let mut stack_offset = 0usize;
+        for (i, param_ty) in signature.param_tys.iter().chain(c_variadic_arg_tys).enumerate() {
+            let param = match param_ty {
+                Type::Int { .. } | Type::Pointer(_) => {
+                    if i < signature.param_tys.len() {
+                        // TODO: pass additional non-variadic arguments on the stack
+                        assert!(next_gpr < 8);
+                        let reg = PhysicalRegister { num: next_gpr, class: RegisterClass::Int };
+                        next_gpr += 1;
+                        ParamLowering::Register(reg)
+                    } else {
+                        let lowering = ParamLowering::Stack { offset: stack_offset };
+                        stack_offset += 8;
+                        lowering
+                    }
+                },
+                _ => todo!(),
+            };
+
+            if i < signature.param_tys.len() {
+                params.push(param);
+            } else {
+                c_variadic_args.push(param);
+            }
+        }
+
+        match *signature.return_ty {
+            Type::Int { .. } | Type::Pointer(_) => {
+                ret_value.push(RetValueLowering::Register(Arm64Reg::R8))
+            },
+            Type::Void => {},
+            _ => todo!(),
+        }
+
+        FunctionCallLowering {
+            signature: FunctionSignatureLowering {
+                params,
+                ret_value,
+            },
+            c_variadic_args,
+        }
+    }
 }
 
 pub struct Builder<'mir> {
