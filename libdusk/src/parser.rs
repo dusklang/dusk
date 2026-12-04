@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use arrayvec::ArrayVec;
 use num_bigint::BigInt;
@@ -1706,6 +1707,7 @@ impl Driver {
 
         // Parse ([self [*[mut]],] param_name: param_ty, param2_name: param2_ty, ...)
         let mut param_names = SmallVec::new();
+        let mut param_name_occurrences = HashMap::<Sym, Vec<SourceRange>>::new();
         let mut param_tys = SmallVec::new();
         let mut param_ranges = SmallVec::new();
         let mut self_parameter = None;
@@ -1716,16 +1718,24 @@ impl Driver {
                 self.start_next_list_item(p, parameter_list.id());
                 let param_range = p.cur().range;
                 param_names.push(name);
+                if name != self.ast.known_idents.underscore {
+                    let name_occurrences = param_name_occurrences.entry(name).or_insert_with(Default::default);
+                    name_occurrences.push(param_range);
+                }
+
                 p.next();
 
                 let ty = 'blk: {
                     // Handle `self` parameters.
-                    if name == self.ast.known_idents.salf
-                        && *p.cur().kind != TokenKind::Colon {
+                    if name == self.ast.known_idents.salf {
+                        if *p.cur().kind == TokenKind::Colon {
+                            self.diag.report_error_no_range_msg("`self` is not allowed as the name of an ordinary parameter", param_range);
+                            // continue with normal handling of the parameter
+                        } else {
                             let self_param = self.parse_self_parameter(p, b, param_range);
                             if param_names.len() > 1 {
                                 // `parse_self_parameter` will return ERROR_TYPE as the self type in the case where this self parameter is inside a free function's parameter list.
-                                // In that case, we shouldn't diagnose diagnose the fact that it doesn't come first in the parameter list, because it shouldn't be there at all.
+                                // In that case, we shouldn't diagnose the fact that it doesn't come first in the parameter list, because it shouldn't be there at all.
                                 // Hence the check for `ty != ERROR_TYPE` below.
                                 if self_param.self_ty != ERROR_TYPE {
                                     self.diag.report_error_no_range_msg("`self` must come first in parameter list", param_range);
@@ -1740,6 +1750,7 @@ impl Driver {
                             };
                             break 'blk ty;
                         }
+                    }
 
                     self.eat_tok(p, TokenKind::Colon)?;
                     let (ty, _ty_range) = self.parse_type(p, b);
@@ -1749,6 +1760,26 @@ impl Driver {
                 param_ranges.push(param_range);
                 param_tys.push(ty);
                 self.eat_separators(p);
+            }
+            let mut param_name_occurrences: Vec<_> = param_name_occurrences.into_iter()
+                .filter(|(_, occurrences)| occurrences.len() > 1)
+                .collect();
+            param_name_occurrences.sort_by_key(|(_, occurrences)| occurrences[0].start);
+            for (name, occurrences) in param_name_occurrences {
+                let mut error = self.diag.report_error_no_range_msg(format!("parameter name `{}` appears more than once", self.interner.read().unwrap().resolve(name).unwrap()), occurrences[0]);
+                for (index, &occurrence) in occurrences[1..].iter().enumerate() {
+                    let occurrence_num = index + 2;
+                    let ones_digit = occurrence_num % 10;
+                    let tens_digit = (occurrence_num % 100) / 10;
+                    let suffix = match (tens_digit, ones_digit) {
+                        (1, _) => "th",
+                        (_, 1) => "st",
+                        (_, 2) => "nd",
+                        (_, 3) => "rd",
+                        (_, _) => "th",
+                    };
+                    error.add_secondary_range_with_msg(occurrence, format!("{}{} appearance here", occurrence_num, suffix));
+                }
             }
             let paren_range = self.eat_tok(p, TokenKind::RightParen)?;
             proto_range = source_info::concat(proto_range, paren_range);
