@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::{min, max};
+use std::collections::BTreeMap;
 use std::str;
 use std::path::{PathBuf, Path};
 use std::fs;
@@ -324,12 +325,139 @@ impl Driver {
     }
 }
 
+#[derive(Debug)]
+struct CommentatedRangeLayout {
+    end: usize,
+    highlight: char,
+    msg: Cow<'static, str>,
+}
+
+#[derive(Debug)]
+struct CommentaryLineEntry {
+    end: usize,
+    commentary: String,
+}
+
+#[derive(Debug, Default)]
+struct CommentaryLine {
+    entries: BTreeMap<usize, CommentaryLineEntry>,
+}
+
+impl CommentaryLine {
+    fn add_spacer(&mut self, highlight_range: Range<usize>, highlight: char) -> bool {
+        let overlap_exists = self.check_overlap(highlight_range.clone());
+        if !overlap_exists {
+            self.add_entry_impl(highlight_range, highlight, Cow::Borrowed(""));
+        }
+        !overlap_exists
+    }
+
+    fn check_overlap(&self, range: Range<usize>) -> bool {
+        self.entries.range(..range.end).next_back().map_or(false, |(_, entry)| entry.end > range.start)
+    }
+
+    fn try_add_entry(&mut self, highlight_range: Range<usize>, highlight: char, msg: Cow<'static, str>) -> bool {
+        let entry_range = if !msg.is_empty() {
+            highlight_range.start..(highlight_range.end + 1 + msg.len())
+        } else {
+            highlight_range.clone()
+        };
+        // Check for overlap between the full entry range (highlight and message) and the rest of the commentary line
+        let overlap_exists = self.entries.range(..entry_range.end + 1).next_back().map_or(false, |(_, entry)| entry.end + 1 > entry_range.start);
+        if overlap_exists {
+            assert!(!self.check_overlap(highlight_range.clone()), "internal compiler error: commentated source range highlight overlap");
+            self.add_entry_impl(highlight_range, highlight, Cow::Borrowed(""));
+            if msg.is_empty() {
+                // If there's no message, then we're done.
+                return true;
+            }
+        } else {
+            self.add_entry_impl(highlight_range, highlight, msg);
+        }
+
+        !overlap_exists
+    }
+
+    fn add_entry_impl(&mut self, highlight_range: Range<usize>, highlight: char, msg: Cow<'static, str>) {
+        let mut commentary = String::new();
+        for _ in highlight_range.clone() {
+            commentary.push(highlight);
+        }
+        if !msg.is_empty() {
+            commentary.push(' ');
+            commentary.push_str(&msg);
+        }
+        self.entries.insert(highlight_range.start, CommentaryLineEntry { end: highlight_range.start + commentary.len(), commentary });
+    }
+}
+
+#[derive(Debug, Default)]
+struct CommentatedLineLayout {
+    ranges: BTreeMap<usize, CommentatedRangeLayout>,
+}
+
+impl CommentatedLineLayout {
+    fn try_add_commentated_range(&mut self, column_range: Range<usize>, highlight: char, msg: Cow<'static, str>) -> bool {
+        let overlap_exists = self.ranges.range(..column_range.end).next_back().map_or(false, |(_, layout)| layout.end > column_range.start);
+        if !overlap_exists {
+            self.ranges.insert(column_range.start, CommentatedRangeLayout { end: column_range.end, highlight, msg });
+        }
+        !overlap_exists
+    }
+
+    fn layout_commentary_lines(&self) -> Vec<CommentaryLine> {
+        let mut lines = Vec::<CommentaryLine>::new();
+        for (&start, range) in self.ranges.iter().rev() {
+            let mut highlight = range.highlight;
+            let mut highlight_range = start..range.end;
+            assert!(!highlight_range.is_empty(), "internal compiler error: found empty diagnostic highlight range");
+            let lower_highlight_range = (highlight_range.end - 1)..highlight_range.end;
+            let mut conflict_number = 0usize;
+            for line_index in 0usize.. {
+                lines.resize_with(std::cmp::max(lines.len(), line_index + 1), Default::default);
+                if conflict_number > 0 {
+                    if lines[line_index].add_spacer(highlight_range.clone(), highlight) {
+                        conflict_number -= 1;
+                    }
+                } else if lines[line_index].try_add_entry(highlight_range, highlight, range.msg.clone()) {
+                    break;
+                } else {
+                    conflict_number = 1;
+                    highlight_range = lower_highlight_range.clone();
+                    highlight = '|';
+                }
+            }
+        }
+        lines
+    }
+}
+
+#[derive(Debug)]
+struct CommentatedSourceLayout {
+    file: SourceFileId,
+    lines: BTreeMap<usize, CommentatedLineLayout>,
+}
+
+impl CommentatedSourceLayout {
+    pub fn new(file: SourceFileId) -> Self {
+        Self {
+            file,
+            lines: Default::default(),
+        }
+    }
+
+    pub fn add_line(&mut self, line_number: usize) -> &mut CommentatedLineLayout {
+        self.lines.entry(line_number).or_default()
+    }
+}
+
 impl Driver {
     pub fn substring_from_range(&self, range: SourceRange) -> Option<&str> {
         let (file, range) = self.lookup_file(range)?;
         Some(self.src_map.files[file].substring_from_range(range))
     }
 
+    // TODO: This function (and associated helpers) assumes ASCII. It shouldn't.
     pub fn print_commentated_source_ranges(&self, ranges: &mut [CommentatedSourceRange]) {
         ranges.sort_by_key(|range| self.get_range(range.range).start);
         let ranges = &*ranges;
@@ -378,49 +506,68 @@ impl Driver {
                 println!();
             }
         };
-        // Pick an impossible file ID so it will be unequal to the file in the 0th group.
-        let mut prev_file = SourceFileId::new(u32::MAX);
+        let mut layouts: Vec<CommentatedSourceLayout> = Vec::new();
         for (i, range) in ranges.iter().enumerate() {
             let Some(group) = &line_range_groups[i] else {
                 continue;
             };
-            if group.file != prev_file {
-                println!("  --> {}", self.src_map.files[group.file].location.display());
-                prev_file = group.file;
+            if layouts.last().map(|layout| layout.file) != Some(group.file) {
+                layouts.push(CommentatedSourceLayout::new(group.file));
             }
-            let next_group = (i + 1 < ranges.len()).then(|| {
-                &line_range_groups[i + 1]
-            });
-            let mut first = true;
-            for line in &group.ranges {
-                if !first {
-                    println!();
-                } else {
-                    first = false;
+            let mut layout = layouts.last_mut().unwrap();
+            for (i, line_range) in group.ranges.iter().enumerate() {
+                while !layout.add_line(line_range.line).try_add_commentated_range(
+                    line_range.start_column..line_range.end_column,
+                    range.highlight,
+                    if i >= group.ranges.len() - 1 {
+                        range.message.clone()
+                    } else {
+                        Cow::Borrowed("")
+                    },
+                ) {
+                    layouts.push(CommentatedSourceLayout::new(group.file));
+                    layout = layouts.last_mut().unwrap();
                 }
-
-                print_source_line(group.file, line.line);
-                print_whitespace(max_line_number_digits);
-                print!(" | ");
-                print_whitespace(line.start_column);
-                let number_of_highlights = line.end_column - line.start_column;
-                print_times(range.highlight, number_of_highlights);
-            }
-            if !range.message.is_empty() {
-                // TODO: Wrap the range message on to multiple lines if necessary.
-                print!(" {}", range.message);
-            }
-            println!();
-            match next_group.and_then(|group| group.as_ref()) {
-                Some(next_group) if next_group.file == group.file && next_group.ranges.first().unwrap().line <= group.ranges.last().unwrap().line + 2 => {
-                    for i in (group.ranges.last().unwrap().line + 1)..next_group.ranges.first().unwrap().line {
-                        print_source_line(next_group.file, i);
-                    }
-                },
-                None => println!(),
-                Some(_) => println!("..."),
             }
         }
+
+        let mut prev_file = None;
+        for layout in layouts {
+            if Some(layout.file) != prev_file {
+                println!("  --> {}", self.src_map.files[layout.file].location.display());
+                prev_file = Some(layout.file);
+            }
+
+            let mut last_line_num = None;
+            for (line_num, line) in layout.lines {
+                if let Some(last_line_num) = last_line_num {
+                    if line_num - last_line_num <= 2 {
+                        for intermediate_line_num in (last_line_num + 1)..line_num {
+                            print_source_line(layout.file, intermediate_line_num);
+                        }
+                    } else {
+                        println!("...");
+                    }
+                }
+                print_source_line(layout.file, line_num);
+                for line in line.layout_commentary_lines() {
+                    print_whitespace(max_line_number_digits);
+                    print!(" | ");
+                    let mut cursor = 0usize;
+                    for (start, entry) in line.entries {
+                        assert!(cursor <= start);
+                        print_whitespace(start - cursor);
+                        cursor = start;
+                        print!("{}", entry.commentary);
+
+                        cursor += entry.commentary.len();
+                    }
+                    println!();
+                }
+                last_line_num = Some(line_num);
+            }
+        }
+        println!();
     }
 }
 

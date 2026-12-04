@@ -23,7 +23,7 @@
 //     }
 // }
 
-fn identity(a: usize, b: usize, c: usize, c: u32,  c: u16, c: i16, c: i8, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: usize, c: u32, c: i32, c: u16, c: i16): usize {
+fn identity(a: usize): usize {
     a
 }
 

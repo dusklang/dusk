@@ -1,5 +1,4 @@
-use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use arrayvec::ArrayVec;
 use num_bigint::BigInt;
@@ -1719,7 +1718,7 @@ impl Driver {
                 let param_range = p.cur().range;
                 param_names.push(name);
                 if name != self.ast.known_idents.underscore {
-                    let name_occurrences = param_name_occurrences.entry(name).or_insert_with(Default::default);
+                    let name_occurrences = param_name_occurrences.entry(name).or_default();
                     name_occurrences.push(param_range);
                 }
 
@@ -1766,9 +1765,8 @@ impl Driver {
                 .collect();
             param_name_occurrences.sort_by_key(|(_, occurrences)| occurrences[0].start);
             for (name, occurrences) in param_name_occurrences {
-                let mut error = self.diag.report_error_no_range_msg(format!("parameter name `{}` appears more than once", self.interner.read().unwrap().resolve(name).unwrap()), occurrences[0]);
-                for (index, &occurrence) in occurrences[1..].iter().enumerate() {
-                    let occurrence_num = index + 2;
+                fn appearance_message(index: usize) -> String {
+                    let occurrence_num = index + 1;
                     let ones_digit = occurrence_num % 10;
                     let tens_digit = (occurrence_num % 100) / 10;
                     let suffix = match (tens_digit, ones_digit) {
@@ -1778,7 +1776,11 @@ impl Driver {
                         (_, 3) => "rd",
                         (_, _) => "th",
                     };
-                    error.add_secondary_range_with_msg(occurrence, format!("{}{} appearance here", occurrence_num, suffix));
+                    format!("{}{} appearance here", occurrence_num, suffix)
+                }
+                let mut error = self.diag.report_error(format!("parameter name `{}` appears more than once", self.interner.read().unwrap().resolve(name).unwrap()), occurrences[0], appearance_message(0));
+                for (index, &occurrence) in occurrences.iter().enumerate().skip(1) {
+                    error.add_secondary_range_with_msg(occurrence, appearance_message(index));
                 }
             }
             let paren_range = self.eat_tok(p, TokenKind::RightParen)?;

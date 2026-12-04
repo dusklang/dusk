@@ -35,7 +35,7 @@ impl DiagnosticReporter {
 
     pub fn check_for_failure(&self) -> bool {
         if self.has_failed() {
-            print!("\n\u{001B}[31mcompilation failed due to previous ");
+            print!("\u{001B}[31mcompilation failed due to previous ");
             self.print_pluralized("error", self.flushed_errors.load(Ordering::Relaxed));
             println!("\u{001B}[0m");
             self.print_warnings();
