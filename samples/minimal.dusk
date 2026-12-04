@@ -28,7 +28,7 @@ fn identity(a: usize): usize {
 }
 
 fn return_int(): usize {
-    7
+    identity(7)
 }
 
 fn return_i32(): i32 {

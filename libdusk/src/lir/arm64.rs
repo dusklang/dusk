@@ -6,6 +6,7 @@ use dusk_proc_macros::display_adapter;
 use crate::driver::Driver;
 use crate::index_counter::IndexCounter;
 use crate::index_vec::IndexVec;
+use crate::linker::exe::Exe;
 use crate::lir::cursor::{Cursor, CursorMut};
 use crate::lir::func::{BlockId, DefOperand, Function, InstrId, LirInstr, OperandConstraint, OperandId, OperandKind, OperandPos, OperandRegistrar, PhysicalRegister, Register, RegisterClass, FrameSlotId, UseOperand, VirtualRegister};
 use crate::target::OperatingSystem;
@@ -54,7 +55,7 @@ impl Arm64Reg {
 }
 
 #[derive(Clone)]
-pub struct ArgOperand {
+pub struct ParamOperand {
     pub src: PhysicalRegister,
     pub dest: DefOperand,
 }
@@ -81,7 +82,7 @@ pub enum StackLocation {
 }
 
 pub enum Arm64Instr {
-    PseudoArgs(Vec<ArgOperand>),
+    PseudoParams(Vec<ParamOperand>),
     PseudoRet(Vec<RetOperand>),
 
     PseudoMovImmediate64 {
@@ -137,7 +138,7 @@ pub enum Arm64Instr {
 impl LirInstr for Arm64Instr {
     fn register_operands(&mut self, registrar: &mut impl OperandRegistrar) {
         match self {
-            Arm64Instr::PseudoArgs(assignments) => for assignment in assignments {
+            Arm64Instr::PseudoParams(assignments) => for assignment in assignments {
                 registrar.add_fixed_def(&mut assignment.dest, assignment.src);
             },
             Arm64Instr::PseudoRet(assignments) => for assignment in assignments {
@@ -391,6 +392,7 @@ pub struct Builder<'mir> {
     value_map: HashMap<mir::ValueId, Value>,
     sig_lowering: FunctionSignatureLowering,
     param_mappings: Vec<ParamMapping>,
+    abi: PlatformAbi,
 }
 
 impl<'mir> Builder<'mir> {
@@ -412,6 +414,7 @@ impl<'mir> Builder<'mir> {
             value_map: Default::default(),
             sig_lowering,
             param_mappings: Default::default(),
+            abi,
         }
     }
 }
@@ -485,7 +488,7 @@ impl Driver {
                         };
                         Value::Const(konst)
                     },
-                    _ => todo!(),
+                    ref instr => todo!("{:?}", instr),
                 }
             },
             mir::ValueKind::Parameter { block, index } => {
@@ -530,7 +533,7 @@ impl Driver {
         self.load_scalar_value(b, block_id, value).into_iter().collect()
     }
 
-    fn build_arm64_lir(&self, b: &mut Builder<'_>) {
+    fn build_arm64_lir(&self, b: &mut Builder<'_>, exe: &mut dyn Exe) {
         // Populate block_map
         let mut cursor = b.mir_func.make_cursor();
         while let Some(mir_block_id) = cursor.next_block() {
@@ -550,7 +553,7 @@ impl Driver {
                 ParamLowering::Register(src) => {
                     let dest = b.func.make_def_operand(src.class);
                     b.param_mappings.push(ParamMapping::Register(dest.reg().as_virtual().unwrap()));
-                    param_operands.push(ArgOperand { src, dest });
+                    param_operands.push(ParamOperand { src, dest });
                 },
                 ParamLowering::Stack { offset } => {
                     fn map_int_stack_param(func: &mut Function<Arm64Instr>, size: DataSize, is_signed: bool, src_offset: usize) -> (ParamMapping, ParamStackCopy) {
@@ -591,7 +594,7 @@ impl Driver {
             if mir_block_id == b.mir_func.entry_block {
                 let param_operands = mem::take(&mut param_operands)
                     .expect("internal compiler error: no parameter list found. Is there more than one MIR entry block?");
-                b.func.push_instr(block_id, Arm64Instr::PseudoArgs(param_operands));
+                b.func.push_instr(block_id, Arm64Instr::PseudoParams(param_operands));
 
                 let param_stack_copies = mem::take(&mut param_stack_copies)
                     .expect("internal compiler error: no param stack copies list found.");
@@ -615,6 +618,20 @@ impl Driver {
                 match instr.kind {
                     mir::InstrKind::Const(_) | mir::InstrKind::Alloca(_) => {
                         self.map_value(b, instr.value);
+                    },
+                    mir::InstrKind::Call(ref call) => {
+                        match *call {
+                            mir::CallKind::Call { ref arguments, ref generic_arguments, func } => {
+                                assert!(generic_arguments.is_empty());
+                                let arguments: Vec<_> = arguments.iter().map(|&arg| self.map_value(b, arg)).collect();
+
+                                let function_sigs = self.mir.function_sigs.pin();
+                                let signature = function_sigs.get(&func).unwrap();
+                                assert_eq!(arguments.len(), signature.ty.param_tys.len());
+                                b.abi.lower_call(&signature.ty, &[]);
+                            },
+                            ref call => todo!("{:?}", call),
+                        }
                     },
                     ref instr => todo!("{:?}", instr)
                 }
@@ -786,11 +803,15 @@ impl Driver {
                 cursor.func.instrs[instr].register_operands(&mut assigner);
             }
         }
+
+        if self.output_lir {
+            println!("{}", self.display_lir_function(&b.func));
+        }
     }
 
-    pub fn build_lir(&self, mir_func: &mir::Function) -> Function<Arm64Instr> {
+    pub fn build_lir(&self, mir_func: &mir::Function, exe: &mut dyn Exe) -> Function<Arm64Instr> {
         let mut b = Builder::new(mir_func, self.os);
-        self.build_arm64_lir(&mut b);
+        self.build_arm64_lir(&mut b, exe);
         b.func
     }
 
@@ -840,7 +861,7 @@ impl Driver {
     }
 
     #[display_adapter]
-    pub fn display_arm64_lir_arg_operand(&self, func: &Function<Arm64Instr>, assignment: &ArgOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
+    pub fn display_arm64_lir_arg_operand(&self, func: &Function<Arm64Instr>, assignment: &ParamOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
         write!(f, "{}", self.display_arm64_lir_reg_pair(func, assignment.dest.reg(), assignment.src, width))
     }
 
@@ -886,19 +907,19 @@ impl Driver {
     #[display_adapter]
     pub fn display_arm64_lir_instr(&self, func: &Function<Arm64Instr>, instr_id: InstrId, f: &mut Formatter) {
         match func.instrs[instr_id] {
-            Arm64Instr::PseudoArgs(ref args) => {
-                write!(f, "@args")?;
-                if !args.is_empty() {
+            Arm64Instr::PseudoParams(ref params) => {
+                write!(f, "@params")?;
+                if !params.is_empty() {
                     write!(f, " {{ ")?;
                     let mut first = true;
-                    for arg in args {
+                    for param in params {
                         if !first {
                             write!(f, ", ")?;
                         } else {
                             first = false;
                         }
 
-                        write!(f, "{}", self.display_arm64_lir_arg_operand(func, arg, RegisterWidth::W64))?;
+                        write!(f, "{}", self.display_arm64_lir_arg_operand(func, param, RegisterWidth::W64))?;
                     }
                     write!(f, " }}")?;
                 }

@@ -49,6 +49,10 @@ struct Opt {
     #[arg(short='m', long)]
     output_mir: bool,
 
+    /// Output LIR in textual format
+    #[arg(short='l', long)]
+    output_lir: bool,
+
     /// Do not make the core library available to your program
     #[arg(long)]
     no_core: bool,
@@ -67,6 +71,10 @@ struct TestCompilerOpt {
     /// Output MIR in textual format
     #[arg(short='m', long)]
     output_mir: bool,
+
+    /// Output MIR in textual format
+    #[arg(short='l', long)]
+    output_lir: bool,
 }
 
 fn flush_diagnostics(driver: &Driver) {
@@ -93,11 +101,11 @@ enum DuskTask<'args> {
 // If `program_args` is `Some`, we will run the `main` function in the interpreter.
 // Otherwise, we will build the program.
 fn dusk_main(task: DuskTask<'_>) -> ExitCode {
-    let (input, arch, os, stop_phase, no_core, output_mir) = match &task {
+    let (input, arch, os, stop_phase, no_core, output_mir, output_lir) = match &task {
         DuskTask::Compile { opt, .. } | DuskTask::Run { opt, .. } => {
-            (Some(&opt.input), opt.arch, opt.os, opt.stop_phase, opt.no_core, opt.output_mir)
+            (Some(&opt.input), opt.arch, opt.os, opt.stop_phase, opt.no_core, opt.output_mir, opt.output_lir)
         },
-        DuskTask::TestCompiler { opt } => (None, Default::default(), Default::default(), Default::default(), false, opt.output_mir),
+        DuskTask::TestCompiler { opt } => (None, Default::default(), Default::default(), Default::default(), false, opt.output_mir, opt.output_lir),
     };
 
     dvm::launch_coordinator_thread();
@@ -109,7 +117,7 @@ fn dusk_main(task: DuskTask<'_>) -> ExitCode {
         DuskTask::TestCompiler { .. } => CompilerMode::TestCompiler,
     };
 
-    let driver = Arc::new(Driver::new(src_map, arch, os, no_core, mode));
+    let driver = Arc::new(Driver::new(src_map, arch, os, no_core, mode, output_lir));
     *DRIVER.write().unwrap() = driver.clone();
     driver.initialize_ast();
 
@@ -270,14 +278,6 @@ fn dusk_main(task: DuskTask<'_>) -> ExitCode {
             let Some(main) = expect_main_func(&driver) else {
                 return ExitCode::FAILURE;
             };
-
-            for func in driver.mir.functions.iter() {
-                let Some(func) = func.get() else {
-                    continue;
-                };
-                let lir_func = driver.build_lir(func);
-                println!("{}\n", driver.display_lir_function(&lir_func));
-            }
 
             #[cfg(debug_assertions)]
             println!("Running main in the interpreter:\n");

@@ -5,7 +5,7 @@ use crate::driver::Driver;
 use crate::index_vec::IndexVec;
 use crate::lir;
 use crate::lir::Function;
-use crate::lir::arm64::ArgOperand;
+use crate::lir::arm64::ParamOperand;
 use crate::lir::arm64::Arm64Instr;
 use crate::lir::arm64::DataSize;
 use crate::lir::arm64::RetOperand;
@@ -28,7 +28,7 @@ impl Arm64Backend {
 trait PlatformAbi {
     type Instr: LirInstr;
 
-    fn generate_prologue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[ArgOperand], code: &mut Arm64Encoder);
+    fn generate_prologue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, params: &[ParamOperand], code: &mut Arm64Encoder);
     fn generate_epilogue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[RetOperand], code: &mut Arm64Encoder);
 
     fn generate_stack_load(&mut self, size: DataSize, is_signed: bool, dest: Reg, location: StackLocation, code: &mut Arm64Encoder);
@@ -71,7 +71,7 @@ impl<'exe> MacOSAbi<'exe> {
 impl<'exe> PlatformAbi for MacOSAbi<'exe> {
     type Instr = Arm64Instr;
 
-    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _args: &[ArgOperand], code: &mut Arm64Encoder) {
+    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
         code.sub64_imm(false, Reg::SP, Reg::SP, (self.frame_size + 16).try_into().unwrap());
         code.stp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, self.frame_size.try_into().unwrap());
         code.add64_imm(false, Reg::FP, Reg::SP, self.frame_size.try_into().unwrap());
@@ -139,7 +139,7 @@ struct WindowsAbi<'exe> {
 impl<'exe> PlatformAbi for WindowsAbi<'exe> {
     type Instr = Arm64Instr;
 
-    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _args: &[ArgOperand], code: &mut Arm64Encoder) {
+    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
         code.stp64(PairAddressMode::PreIndex, Reg::FP, Reg::LR, Reg::SP, -self.frame_size);
         code.mov64(Reg::FP, Reg::SP);
     }
@@ -194,7 +194,7 @@ struct LinuxAbi<'exe> {
 impl<'exe> PlatformAbi for LinuxAbi<'exe> {
     type Instr = Arm64Instr;
 
-    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _args: &[ArgOperand], code: &mut Arm64Encoder) {
+    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
         code.stp64(PairAddressMode::PreIndex, Reg::R29, Reg::R30, Reg::SP, -16);
         code.mov64(Reg::R29, Reg::SP);
     }
@@ -241,8 +241,8 @@ impl Backend for Arm64Backend {
         Arch::Arm64
     }
 
-    fn lower_func(&self, d: &Driver, func_index: FuncId, _is_main: bool, _exe: &mut dyn Exe) -> Function<Arm64Instr> {
-        d.build_lir(d.mir.functions[func_index].get().unwrap())
+    fn lower_func(&self, d: &Driver, func_index: FuncId, _is_main: bool, exe: &mut dyn Exe) -> Function<Arm64Instr> {
+        d.build_lir(d.mir.functions[func_index].get().unwrap(), exe)
     }
 
     fn generate_func(&self, d: &Driver, func: &crate::lir::Function<Self::Instr>, is_main: bool, exe: &mut dyn Exe) -> ExeFuncId {
@@ -261,7 +261,7 @@ impl Backend for Arm64Backend {
         cursor.goto_top(func.entry_block().unwrap());
         while let Some(instr) = cursor.next_instr() {
             match func.instrs[instr] {
-                Arm64Instr::PseudoArgs(ref args) => abi.generate_prologue(d, func, args, &mut code),
+                Arm64Instr::PseudoParams(ref params) => abi.generate_prologue(d, func, params, &mut code),
                 Arm64Instr::PseudoRet(ref operands) => abi.generate_epilogue(d, func, operands, &mut code),
                 Arm64Instr::Mov { width, src, ref dest } => {
                     let src = src.reg().as_physical().unwrap();

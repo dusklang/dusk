@@ -27,6 +27,7 @@ pub struct Driver {
     // TODO: bitflags
     pub no_core: bool,
     pub mode: CompilerMode,
+    pub output_lir: bool,
 
     // Concurrently-accessible global state (these don't really need to be Arcs, they just are for the time being).
     pub diag: Arc<DiagnosticReporter>,
@@ -57,7 +58,7 @@ pub enum CompilerMode {
 }
 
 impl Driver {
-    pub fn new(src_map: SourceMap, arch: Arch, os: OperatingSystem, no_core: bool, mode: CompilerMode) -> Self {
+    pub fn new(src_map: SourceMap, arch: Arch, os: OperatingSystem, no_core: bool, mode: CompilerMode, output_lir: bool) -> Self {
         let interner: Arc<RwLock<StringInterner>> = Default::default();
         let ast = Ast {
             known_idents: KnownIdents::new(&interner),
@@ -66,6 +67,7 @@ impl Driver {
         let val = Self {
             arch,
             os,
+            output_lir,
             src_map: Arc::new(src_map),
             interner,
             types: Default::default(),
@@ -77,6 +79,7 @@ impl Driver {
             ast,
 
             mutable_state: Default::default(),
+
         };
         val.mutable_state.try_write().unwrap().ast.generic_ctxs.push(GenericCtx::Blank);
         val
