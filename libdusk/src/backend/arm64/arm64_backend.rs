@@ -33,6 +33,8 @@ trait PlatformAbi {
 
     fn generate_stack_load(&mut self, size: DataSize, is_signed: bool, dest: Reg, location: StackLocation, code: &mut Arm64Encoder);
     fn generate_stack_store(&mut self, size: DataSize, src: Reg, location: StackLocation, code: &mut Arm64Encoder);
+
+    fn generate_call(&mut self, func: ExeFuncId, code: &mut Arm64Encoder);
 }
 
 struct MacOSAbi<'exe> {
@@ -123,6 +125,13 @@ impl<'exe> PlatformAbi for MacOSAbi<'exe> {
             DataSize::Bits64 => code.str64(src, Reg::SP, sp_offset.try_into().unwrap()),
         }
     }
+
+    fn generate_call(&mut self, func: ExeFuncId, code: &mut Arm64Encoder) {
+        let fixup = self.exe.use_dusk_func(func);
+        // TODO: use bl with an immediate PC offset when possible
+        code.load_fixed_up_address(Reg::R9, fixup);
+        code.blr(Reg::R9);
+    }
 }
 
 struct WindowsAbi<'exe> {
@@ -163,6 +172,13 @@ impl<'exe> PlatformAbi for WindowsAbi<'exe> {
 
     fn generate_stack_store(&mut self, _size: DataSize, _src: Reg, _location: StackLocation, _code: &mut Arm64Encoder) {
         todo!();
+    }
+
+    fn generate_call(&mut self, func: ExeFuncId, code: &mut Arm64Encoder) {
+        let fixup = self.exe.use_dusk_func(func);
+        // TODO: use bl with an immediate PC offset when possible
+        code.load_fixed_up_address(Reg::R9, fixup);
+        code.blr(Reg::R9);
     }
 }
 
@@ -223,6 +239,13 @@ impl<'exe> PlatformAbi for LinuxAbi<'exe> {
     fn generate_stack_store(&mut self, _size: DataSize, _src: Reg, _location: StackLocation, _code: &mut Arm64Encoder) {
         todo!();
     }
+
+    fn generate_call(&mut self, func: ExeFuncId, code: &mut Arm64Encoder) {
+        let fixup = self.exe.use_dusk_func(func);
+        // TODO: use bl with an immediate PC offset when possible
+        code.load_fixed_up_address(Reg::R9, fixup);
+        code.blr(Reg::R9);
+    }
 }
 
 impl<'exe> LinuxAbi<'exe> {
@@ -245,7 +268,7 @@ impl Backend for Arm64Backend {
         d.build_lir(d.mir.functions[func_index].get().unwrap(), exe)
     }
 
-    fn generate_func(&self, d: &Driver, func: &crate::lir::Function<Self::Instr>, is_main: bool, exe: &mut dyn Exe) -> ExeFuncId {
+    fn generate_func(&self, d: &Driver, func_index: ExeFuncId, func: &crate::lir::Function<Self::Instr>, is_main: bool, exe: &mut dyn Exe) {
         let mut code = Arm64Encoder::new();
 
         assert_eq!(func.make_cursor().blocks_iter().count(), 1);
@@ -263,6 +286,9 @@ impl Backend for Arm64Backend {
             match func.instrs[instr] {
                 Arm64Instr::PseudoParams(ref params) => abi.generate_prologue(d, func, params, &mut code),
                 Arm64Instr::PseudoRet(ref operands) => abi.generate_epilogue(d, func, operands, &mut code),
+                Arm64Instr::PseudoCall(callee_func, _, _) => {
+                    abi.generate_call(callee_func, &mut code);
+                },
                 Arm64Instr::Mov { width, src, ref dest } => {
                     let src = src.reg().as_physical().unwrap();
                     let src: RegOrSp = src.try_into().unwrap();
@@ -302,7 +328,7 @@ impl Backend for Arm64Backend {
 
         drop(abi);
 
-        exe.add_func(Box::new(code))
+        exe.add_func_code(func_index, Box::new(code));
     }
 }
 

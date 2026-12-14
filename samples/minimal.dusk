@@ -40,4 +40,5 @@ fn return_i8(): i8 {
 }
 
 fn main() {
+    f :: identity(return_int())
 }

@@ -24,7 +24,9 @@ impl<B> AnyBackend for B where B: Backend {
     }
     fn compile_func(&self, d: &Driver, func_index: mir::FuncId, is_main: bool, exe: &mut dyn Exe) -> ExeFuncId {
         let func = self.lower_func(d, func_index, is_main, exe);
-        self.generate_func(d, &func, is_main, exe)
+        let exe_func_id = exe.register_func(func_index);
+        self.generate_func(d, exe_func_id, &func, is_main, exe);
+        exe_func_id
     }
 }
 
@@ -33,7 +35,7 @@ pub trait Backend: AnyBackend {
 
     fn arch(&self) -> Arch;
     fn lower_func(&self, d: &Driver, func_index: mir::FuncId, is_main: bool, exe: &mut dyn Exe) -> lir::Function<Self::Instr>;
-    fn generate_func(&self, d: &Driver, func: &lir::Function<Self::Instr>, is_main: bool, exe: &mut dyn Exe) -> ExeFuncId;
+    fn generate_func(&self, d: &Driver, func_index: ExeFuncId, func: &lir::Function<Self::Instr>, is_main: bool, exe: &mut dyn Exe);
 }
 
 impl Driver {

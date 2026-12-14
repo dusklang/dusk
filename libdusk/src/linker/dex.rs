@@ -562,11 +562,19 @@ impl Exe for DexExe {
         todo!()
     }
 
+    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupLocationId {
+        todo!()
+    }
+
     fn use_cstring(&mut self, _string: &CStr) -> FixupLocationId {
         todo!()
     }
 
-    fn add_func(&mut self, _blob: Box<dyn crate::backend::CodeBlob>) -> ExeFuncId {
+    fn register_func(&mut self, _func: FuncId) -> ExeFuncId {
+        unimplemented!()
+    }
+
+    fn add_func_code(&mut self, _func: ExeFuncId, _blob: Box<dyn crate::backend::CodeBlob>) {
         unimplemented!()
     }
 

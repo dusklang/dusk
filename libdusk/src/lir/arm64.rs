@@ -6,7 +6,7 @@ use dusk_proc_macros::display_adapter;
 use crate::driver::Driver;
 use crate::index_counter::IndexCounter;
 use crate::index_vec::IndexVec;
-use crate::linker::exe::Exe;
+use crate::linker::exe::{Exe, ExeFuncId};
 use crate::lir::cursor::{Cursor, CursorMut};
 use crate::lir::func::{BlockId, DefOperand, Function, InstrId, LirInstr, OperandConstraint, OperandId, OperandKind, OperandPos, OperandRegistrar, PhysicalRegister, Register, RegisterClass, FrameSlotId, UseOperand, VirtualRegister};
 use crate::target::OperatingSystem;
@@ -66,6 +66,18 @@ pub struct RetOperand {
     pub dest: PhysicalRegister,
 }
 
+#[derive(Clone)]
+pub struct CallArgumentOperand {
+    pub src: UseOperand,
+    pub dest: PhysicalRegister,
+}
+
+#[derive(Clone)]
+pub struct CallReturnValueOperand {
+    pub src: PhysicalRegister,
+    pub dest: DefOperand,
+}
+
 #[derive(Clone, Copy)]
 pub enum StackLocation {
     // Slots from this function's stack frame, i.e. sandwiched in between SP and FP, if a frame
@@ -84,6 +96,8 @@ pub enum StackLocation {
 pub enum Arm64Instr {
     PseudoParams(Vec<ParamOperand>),
     PseudoRet(Vec<RetOperand>),
+
+    PseudoCall(ExeFuncId, Vec<CallArgumentOperand>, Vec<CallReturnValueOperand>),
 
     PseudoMovImmediate64 {
         dest: DefOperand,
@@ -138,12 +152,22 @@ pub enum Arm64Instr {
 impl LirInstr for Arm64Instr {
     fn register_operands(&mut self, registrar: &mut impl OperandRegistrar) {
         match self {
-            Arm64Instr::PseudoParams(assignments) => for assignment in assignments {
-                registrar.add_fixed_def(&mut assignment.dest, assignment.src);
+            Arm64Instr::PseudoParams(operands) => for operand in operands {
+                registrar.add_fixed_def(&mut operand.dest, operand.src);
             },
-            Arm64Instr::PseudoRet(assignments) => for assignment in assignments {
-                registrar.add_fixed_use(&mut assignment.src, assignment.dest);
+            Arm64Instr::PseudoRet(operands) => for operand in operands {
+                registrar.add_fixed_use(&mut operand.src, operand.dest);
             },
+            Arm64Instr::PseudoCall(_, arg_operands, ret_value_operands) => {
+                for operand in arg_operands {
+                    registrar.add_fixed_use(&mut operand.src, operand.dest);
+                }
+
+                for operand in ret_value_operands {
+                    registrar.add_fixed_def(&mut operand.dest, operand.src);
+                }
+            },
+
             Arm64Instr::PseudoMovImmediate32 { dest, .. } | Arm64Instr::PseudoMovImmediate64 { dest, .. }
                 | Arm64Instr::PseudoLoadStack { dest, .. }
                 | Arm64Instr::MovN { dest, .. } | Arm64Instr::MovZ { dest, .. } => registrar.add_def(dest),
@@ -249,7 +273,7 @@ enum Value {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ParamLowering {
     Register(PhysicalRegister),
     Stack {
@@ -269,6 +293,7 @@ enum ParamMapping {
     },
 }
 
+#[derive(Debug)]
 enum RetValueLowering {
     Register(PhysicalRegister),
     ByReference(PhysicalRegister),
@@ -627,8 +652,40 @@ impl Driver {
 
                                 let function_sigs = self.mir.function_sigs.pin();
                                 let signature = function_sigs.get(&func).unwrap();
-                                assert_eq!(arguments.len(), signature.ty.param_tys.len());
                                 let lowering = b.abi.lower_call(&signature.ty, &[]);
+                                assert_eq!(arguments.len(), signature.ty.param_tys.len());
+                                assert_eq!(arguments.len(), lowering.signature.params.len());
+                                let exe_func = exe.register_func(func);
+                                let mut arg_operands = Vec::new();
+                                for (&arg_value, param_lowering) in arguments.iter().zip(&lowering.signature.params) {
+                                    match *param_lowering {
+                                        ParamLowering::Register(dest) => {
+                                            let src = self.load_scalar_value(b, block_id, arg_value).unwrap();
+                                            arg_operands.push(CallArgumentOperand { src, dest });
+                                        },
+                                        ref l => todo!("{:?}", l),
+                                    }
+                                }
+
+                                let mut return_value_operands = Vec::new();
+                                let ret_value = match lowering.signature.ret_value.len() {
+                                    0 => Value::Nothing,
+                                    1 => match lowering.signature.ret_value[0] {
+                                        RetValueLowering::Register(src) => {
+                                            let dest = b.func.make_def_operand(src.class);
+                                            let reg = dest.reg().as_virtual().unwrap();
+                                            return_value_operands.push(CallReturnValueOperand { src, dest });
+                                            Value::VirtualRegister(reg)
+                                        },
+                                        ref l => todo!("{:?}", l),
+                                    },
+                                    n => todo!("{} return value operands", n),
+                                };
+
+
+                                b.value_map.insert(instr.value, ret_value);
+
+                                b.func.push_instr(block_id, Arm64Instr::PseudoCall(exe_func, arg_operands, return_value_operands));
                             },
                             ref call => todo!("{:?}", call),
                         }
@@ -709,7 +766,7 @@ impl Driver {
             }
         }
 
-        #[derive(Default)]
+        #[derive(Default, Debug)]
         struct OperandAssigner {
             operands: IndexCounter<OperandId>,
             assignments: IndexVec<OperandId, PhysicalRegister>,
@@ -871,6 +928,16 @@ impl Driver {
     }
 
     #[display_adapter]
+    pub fn display_arm64_lir_call_arg_operand(&self, func: &Function<Arm64Instr>, assignment: &CallArgumentOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
+        write!(f, "{}", self.display_arm64_lir_reg_pair(func, assignment.src.reg(), assignment.dest, width))
+    }
+
+    #[display_adapter]
+    pub fn display_arm64_lir_call_ret_value_operand(&self, func: &Function<Arm64Instr>, assignment: &CallReturnValueOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
+        write!(f, "{}", self.display_arm64_lir_reg_pair(func, assignment.dest.reg(), assignment.src, width))
+    }
+
+    #[display_adapter]
     pub fn display_arm64_lir_mov_instr_with_src(&self, func: &Function<Arm64Instr>, src: UseOperand, dest: &DefOperand, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, immediate: u64, shift: u8, variant: char, f: &mut Formatter) {
         write!(f, "mov{} {}, {}, #{}", variant, self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_register(func, src.reg(), width), immediate)?;
         if shift > 0 {
@@ -942,6 +1009,49 @@ impl Driver {
                     }
                     write!(f, " }}")?;
                 }
+            },
+            Arm64Instr::PseudoCall(callee, ref arg_operands, ref ret_value_operands) => {
+                write!(f, "@call {:?}(", callee)?;
+
+                if !arg_operands.is_empty() {
+                    write!(f, "args: ")?;
+                    if arg_operands.len() == 1 {
+                        write!(f, "{}", self.display_arm64_lir_call_arg_operand(func, &arg_operands[0], RegisterWidth::W64))?;
+                    } else {
+                        write!(f, " {{ ")?;
+                        let mut first = true;
+                        for arg_operand in arg_operands {
+                            if !first {
+                                write!(f, ", ")?;
+                            } else {
+                                first = false;
+                            }
+
+                            write!(f, "{}", self.display_arm64_lir_call_arg_operand(func, arg_operand, RegisterWidth::W64))?;
+                        }
+                        write!(f, " }}")?;
+                    }
+                    if !ret_value_operands.is_empty() {
+                        write!(f, ", ")?;
+                    }
+                }
+
+                if !ret_value_operands.is_empty() {
+                    write!(f, "result: {{ ")?;
+                    let mut first = true;
+                    for operand in ret_value_operands {
+                        if !first {
+                            write!(f, ", ")?;
+                        } else {
+                            first = false;
+                        }
+
+                        write!(f, "{}", self.display_arm64_lir_call_ret_value_operand(func, operand, RegisterWidth::W64))?;
+                    }
+                    write!(f, " }}")?;
+                }
+
+                write!(f, ")")?;
             },
             Arm64Instr::PseudoMovImmediate32 { ref dest, immediate } => write!(f, "@mov32 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W32), immediate)?,
             Arm64Instr::PseudoMovImmediate64 { ref dest, immediate } => write!(f, "@mov64 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W64), immediate)?,

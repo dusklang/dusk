@@ -17,6 +17,7 @@ use crate::linker::exe::*;
 use crate::linker::byte_swap::*;
 use crate::linker::Linker;
 use crate::index_vec::*;
+use crate::lir::func;
 use crate::mir::FuncId;
 use crate::tbd_parser::parse_tbd;
 use crate::driver::Driver;
@@ -609,11 +610,15 @@ impl Linker for MachOLinker {
         let _lib_system = exe.import_dynamic_library("libSystem");
 
         let mut main_func = None;
+        let mut dusk_func_symbols = Vec::new();
         for func_index in d.mir.functions.indices() {
             let is_main = func_index == main_function_index;
             let id = backend.compile_func(d, func_index, is_main, &mut exe);
             if is_main {
                 main_func = Some(id);
+            }
+            if let Some(name) = d.mir.functions[func_index].get().unwrap().name {
+                dusk_func_symbols.push((id, name));
             }
         }
         let main_func = main_func.expect("generate_func must generate a code blob for main function");
@@ -721,14 +726,22 @@ impl Linker for MachOLinker {
             }
         );
         let text_section_offset = self.get_section_offset(text_section);
-        let entry_point_file_offset = self.get_section_offset(text_section) + exe_code_layout.func_offset(main_func);
-        local_symbols.push(
-            Symbol {
-                symbol: "_main".to_string(),
-                internal_address: Some(TEXT_ADDR + entry_point_file_offset as u64),
-                description: SymbolDescription::new(0, false, false, false, false, 0),
+        let entry_point_file_offset = text_section_offset + exe_code_layout.func_offset(main_func);
+        for (func, name) in dusk_func_symbols {
+            let symbol = format!("_{}", d.interner.read().unwrap().resolve(name).unwrap());
+            if func == main_func {
+                debug_assert_eq!(&symbol, "_main");
             }
-        );
+
+            let symbol_offset = exe_code_layout.func_offset(func);
+            local_symbols.push(
+                Symbol {
+                    symbol: symbol,
+                    internal_address: Some(TEXT_ADDR + (text_section_offset + symbol_offset) as u64),
+                    description: SymbolDescription::new(0, false, false, false, false, 0),
+                }
+            );
+        }
         for import in &exe.imported_symbols {
             imported_symbols.push(
                 Symbol {
@@ -935,7 +948,6 @@ impl Linker for MachOLinker {
         let function_starts_start = self.buf.pos();
         // offset to first function, relative to the beginning of the __TEXT segment (aka, beginning of file).
         // subsequent functions would be specified relative to the previous one in the list.
-        let text_section_offset = self.get_section_offset(text_section);
         self.buf.push_uleb128(text_section_offset as u32);
         self.buf.pad_to_next_boundary(8);
         let function_starts_len = self.buf.pos() - function_starts_start;
@@ -1020,12 +1032,13 @@ impl Linker for MachOLinker {
         }
 
         let cstring_section_offset = cstring_section.map(|section| self.get_section_offset(section));
-        let final_code = exe.code.perform_fixups(&exe_code_layout, self.get_section_offset(text_section), |fixup| {
+        let final_code = exe.code.perform_fixups(&exe_code_layout, text_section_offset, |fixup| {
             match exe.fixup_locations[fixup] {
                 MachOFixupLocation::GotEntry(got_entry_id) => (got_begin + got_entry_id.index() * 8, Indirection::Direct),
                 MachOFixupLocation::ObjcSelectorId(id) => (objc_selrefs_begin + id.index() * 8, Indirection::Direct),
                 MachOFixupLocation::ConstantNSStringId(id) => (cfstrings_begin + id.index() * 32, Indirection::Indirect),
                 MachOFixupLocation::CStringSectionOffset(offset) => (cstring_section_offset.unwrap() + offset, Indirection::Indirect),
+                MachOFixupLocation::DuskFunc(func) => (text_section_offset + exe_code_layout.func_offset(func), Indirection::Indirect),
             }
         });
 
@@ -1496,6 +1509,7 @@ enum MachOFixupLocation {
     ObjcSelectorId(ObjcSelectorId),
     CStringSectionOffset(usize),
     ConstantNSStringId(ConstantNSStringId),
+    DuskFunc(ExeFuncId),
 }
 
 #[derive(Clone, Copy)]
@@ -1605,13 +1619,21 @@ impl Exe for MachOExe {
         self.fixup_locations.push(MachOFixupLocation::GotEntry(got_entry))
     }
 
+    fn use_dusk_func(&mut self, func: ExeFuncId) -> FixupLocationId {
+        self.fixup_locations.push(MachOFixupLocation::DuskFunc(func))
+    }
+
     fn use_cstring(&mut self, string: &CStr) -> FixupLocationId {
         let offset = self.intern_cstring(string);
         self.fixup_locations.push(MachOFixupLocation::CStringSectionOffset(offset))
     }
 
-    fn add_func(&mut self, blob: Box<dyn CodeBlob>) -> ExeFuncId {
-        self.code.push(blob)
+    fn register_func(&mut self, func: FuncId) -> ExeFuncId {
+        self.code.register_func(func)
+    }
+
+    fn add_func_code(&mut self, func: ExeFuncId, blob: Box<dyn CodeBlob>) {
+        self.code.add_func_code(func, blob);
     }
 
     fn as_objc_exe(&mut self) -> Option<&mut dyn ObjCExe> {

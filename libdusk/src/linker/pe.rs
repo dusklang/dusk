@@ -656,12 +656,20 @@ impl Exe for PEExe {
         self.fixup_locations.push(PEFixupLocation::ImportedProc(symbol))
     }
 
+    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupLocationId {
+        todo!("Dusk function usage")
+    }
+
     fn use_cstring(&mut self, string: &CStr) -> FixupLocationId {
         let offset = self.intern_cstring(string);
         self.fixup_locations.push(PEFixupLocation::RDataSectionOffset(offset))
     }
 
-    fn add_func(&mut self, blob: Box<dyn CodeBlob>) -> ExeFuncId {
-        self.code.push(blob)
+    fn register_func(&mut self, func: FuncId) -> ExeFuncId {
+        self.code.register_func(func)
+    }
+
+    fn add_func_code(&mut self, func: ExeFuncId, blob: Box<dyn CodeBlob>) {
+        self.code.add_func_code(func, blob);
     }
 }

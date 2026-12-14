@@ -1,6 +1,6 @@
-use std::ffi::CStr;
+use std::{collections::HashMap, ffi::CStr};
 
-use crate::{backend::{CodeBlob, CodeBlobExt, Indirection}, index_vec::IndexVec, linker::dex::DexExe};
+use crate::{backend::{CodeBlob, CodeBlobExt, Indirection}, index_vec::IndexVec, linker::dex::DexExe, mir};
 
 define_index_type!(pub struct DynLibId = u32;);
 define_index_type!(pub struct ImportedSymbolId = u32;);
@@ -28,26 +28,35 @@ impl ExeCodeLayout {
 
 #[derive(Default)]
 pub struct ExeCode {
-    func_blobs: IndexVec<ExeFuncId, Box<dyn CodeBlob>>,
+    mir_func_map: HashMap<mir::FuncId, ExeFuncId>,
+    func_blobs: IndexVec<ExeFuncId, Option<Box<dyn CodeBlob>>>,
 }
 
 impl ExeCode {
-    pub fn push(&mut self, blob: Box<dyn CodeBlob>) -> ExeFuncId {
-        self.func_blobs.push(blob)
+    pub fn register_func(&mut self, func: mir::FuncId) -> ExeFuncId {
+        *self.mir_func_map.entry(func).or_insert_with(|| {
+            self.func_blobs.push(None)
+        })
+    }
+
+    pub fn add_func_code(&mut self, func: ExeFuncId, blob: Box<dyn CodeBlob>) {
+        assert!(self.func_blobs[func].is_none(), "func {:?} already has code", func);
+        self.func_blobs[func] = Some(blob);
     }
 
     pub fn get_blob(&self, index: ExeFuncId) -> Option<&dyn CodeBlob> {
-        Some(&*self.func_blobs[index])
+        self.func_blobs[index].as_deref()
     }
 
     pub fn get_blob_mut(&mut self, index: ExeFuncId) -> Option<&mut dyn CodeBlob> {
-        Some(&mut *self.func_blobs[index])
+        self.func_blobs[index].as_deref_mut().map(|blob| blob as &mut dyn CodeBlob)
     }
 
     pub fn perform_layout(&self) -> ExeCodeLayout {
         let mut layout = ExeCodeLayout::default();
 
         for (func, blob) in self.func_blobs.iter_enumerated() {
+            let blob = blob.as_deref().expect("All functions must have code blocks before performing layout");
             let offset = layout.len;
             layout.len += blob.len();
             layout.func_offsets.push_at(func, offset);
@@ -59,6 +68,7 @@ impl ExeCode {
     pub fn perform_fixups(&mut self, layout: &ExeCodeLayout, code_addr: usize, mut get_fixup_addr: impl FnMut(FixupLocationId) -> (usize, Indirection)) -> Vec<u8> {
         let mut code = Vec::new();
         for (blob, &offset) in self.func_blobs.iter_mut().zip(&layout.func_offsets) {
+            let blob = blob.as_deref_mut().expect("All functions must have code blocks before performing fixups");
             assert_eq!(offset, code.len());
             let code_addr = code_addr + code.len();
             let blob_code = blob.perform_fixups(code_addr, &mut get_fixup_addr);
@@ -76,13 +86,15 @@ pub trait Exe {
 
     fn use_imported_symbol(&mut self, symbol: ImportedSymbolId) -> FixupLocationId;
 
+    fn use_dusk_func(&mut self, func: ExeFuncId) -> FixupLocationId;
+
     // TODO: as a performance optimization, perhaps we should have separate methods to intern and use C strings?
     fn use_cstring(&mut self, string: &CStr) -> FixupLocationId;
 
-    // TODO: CodeBlob is not usable for Dex files (and honestly probably insufficient for all executable types if I were to implement features like debug info, for example)
-    // I should instead think of a better interface that makes Exe more knowledgeable about functions/methods. E.g., `add_func(FuncSignatureId) -> ExeFuncId` with platform-specific
-    // methods for things like creating a function signature, or adding code to a function.
-    fn add_func(&mut self, blob: Box<dyn CodeBlob>) -> ExeFuncId;
+    fn register_func(&mut self, func: mir::FuncId) -> ExeFuncId;
+
+    // TODO: CodeBlob is not usable for Dex files. I should think of a better interface.
+    fn add_func_code(&mut self, func: ExeFuncId, blob: Box<dyn CodeBlob>);
 
     // Platform or runtime-specific extensions (a bit hacky, but also kind of unavoidable I think)
     fn as_objc_exe(&mut self) -> Option<&mut dyn ObjCExe> { None }

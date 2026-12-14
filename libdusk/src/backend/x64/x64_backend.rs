@@ -96,6 +96,8 @@ impl AnyBackend for X64Backend {
             _ => todo!("{}", d.display_mir_terminator(func, terminator)),
         }
 
-        exe.add_func(Box::new(code))
+        let exe_func_id = exe.register_func(func_index);
+        exe.add_func_code(exe_func_id, Box::new(code));
+        exe_func_id
     }
 }
