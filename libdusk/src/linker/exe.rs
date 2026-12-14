@@ -1,4 +1,4 @@
-use std::{ffi::CStr, ops::{Index, IndexMut}};
+use std::ffi::CStr;
 
 use crate::{backend::{CodeBlob, CodeBlobExt, Indirection}, index_vec::IndexVec, linker::dex::DexExe};
 
@@ -13,30 +13,52 @@ pub struct Fixup {
 }
 
 #[derive(Default)]
-pub struct ExeCode {
-    func_blobs: IndexVec<ExeFuncId, Box<dyn CodeBlob>>,
+pub struct ExeCodeLayout {
     func_offsets: IndexVec<ExeFuncId, usize>,
     len: usize,
 }
 
-impl ExeCode {
-    pub fn push(&mut self, blob: Box<dyn CodeBlob>) -> ExeFuncId {
-        let offset = self.len;
-        self.len += blob.len();
-        let id = self.func_blobs.push(blob);
-        self.func_offsets.push_at(id, offset);
-        id
-    }
-
+impl ExeCodeLayout {
     pub fn len(&self) -> usize { self.len }
 
     pub fn func_offset(&self, index: ExeFuncId) -> usize {
         self.func_offsets[index]
     }
+}
 
-    pub fn perform_fixups(&mut self, code_addr: usize, mut get_fixup_addr: impl FnMut(FixupLocationId) -> (usize, Indirection)) -> Vec<u8> {
+#[derive(Default)]
+pub struct ExeCode {
+    func_blobs: IndexVec<ExeFuncId, Box<dyn CodeBlob>>,
+}
+
+impl ExeCode {
+    pub fn push(&mut self, blob: Box<dyn CodeBlob>) -> ExeFuncId {
+        self.func_blobs.push(blob)
+    }
+
+    pub fn get_blob(&self, index: ExeFuncId) -> Option<&dyn CodeBlob> {
+        Some(&*self.func_blobs[index])
+    }
+
+    pub fn get_blob_mut(&mut self, index: ExeFuncId) -> Option<&mut dyn CodeBlob> {
+        Some(&mut *self.func_blobs[index])
+    }
+
+    pub fn perform_layout(&self) -> ExeCodeLayout {
+        let mut layout = ExeCodeLayout::default();
+
+        for (func, blob) in self.func_blobs.iter_enumerated() {
+            let offset = layout.len;
+            layout.len += blob.len();
+            layout.func_offsets.push_at(func, offset);
+        }
+
+        layout
+    }
+
+    pub fn perform_fixups(&mut self, layout: &ExeCodeLayout, code_addr: usize, mut get_fixup_addr: impl FnMut(FixupLocationId) -> (usize, Indirection)) -> Vec<u8> {
         let mut code = Vec::new();
-        for (blob, &offset) in self.func_blobs.iter_mut().zip(&self.func_offsets) {
+        for (blob, &offset) in self.func_blobs.iter_mut().zip(&layout.func_offsets) {
             assert_eq!(offset, code.len());
             let code_addr = code_addr + code.len();
             let blob_code = blob.perform_fixups(code_addr, &mut get_fixup_addr);
@@ -44,20 +66,6 @@ impl ExeCode {
         }
 
         code
-    }
-}
-
-impl Index<ExeFuncId> for ExeCode {
-    type Output = dyn CodeBlob;
-
-    fn index(&self, index: ExeFuncId) -> &Self::Output {
-        &*self.func_blobs[index]
-    }
-}
-
-impl IndexMut<ExeFuncId> for ExeCode {
-    fn index_mut(&mut self, index: ExeFuncId) -> &mut Self::Output {
-        &mut *self.func_blobs[index]
     }
 }
 

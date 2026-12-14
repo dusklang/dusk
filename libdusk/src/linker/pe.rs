@@ -333,8 +333,11 @@ impl Linker for PELinker {
             }
         }
         let main_func = main_func.expect("compile_func must generate a code blob for main function");
-        let address_of_entry_point = address_of_text_section + exe.code.func_offset(main_func);
-        self.buf.pad_with_zeroes(exe.code.len());
+
+        let exe_code_layout = exe.code.perform_layout();
+
+        let address_of_entry_point = address_of_text_section + exe_code_layout.func_offset(main_func);
+        self.buf.pad_with_zeroes(exe_code_layout.len());
 
         let size_of_code = self.end_section(text_section, text_header);
 
@@ -417,7 +420,7 @@ impl Linker for PELinker {
             }
         );
 
-        let code = exe.code.perform_fixups(text_section.rva, |fixup| {
+        let code = exe.code.perform_fixups(&exe_code_layout, text_section.rva, |fixup| {
             match exe.fixup_locations[fixup] {
                 PEFixupLocation::ImportedProc(proc) => {
                     let proc = &exe.procs[proc];

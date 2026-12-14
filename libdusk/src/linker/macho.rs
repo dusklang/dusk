@@ -618,6 +618,8 @@ impl Linker for MachOLinker {
         }
         let main_func = main_func.expect("generate_func must generate a code blob for main function");
 
+        let exe_code_layout = exe.code.perform_layout();
+
         let mach_header = self.buf.alloc::<MachHeader>();
 
         let lc_begin = self.buf.pos();
@@ -626,7 +628,7 @@ impl Linker for MachOLinker {
         self.add_info_to_segment(page_zero, SegmentOffset::PageZero, SegmentSize::Different { vm_size: TEXT_ADDR as usize, file_size: 0 });
 
         let mut text_segment = self.alloc_text_segment();
-        let text_section = self.reserve_text_section(&mut text_segment, "__text", exe.code.len(), 4, SectionFlags::new(SectionType::Regular, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS));
+        let text_section = self.reserve_text_section(&mut text_segment, "__text", exe_code_layout.len(), 4, SectionFlags::new(SectionType::Regular, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS));
         let cstring_section = (!exe.cstrings.is_empty()).then(|| self.reserve_text_section(&mut text_segment, "__cstring", exe.cstrings.len(), 1, SectionFlags::new(SectionType::CStringLiterals, 0)));
         let objc_methname_section = (!exe.objc_method_names.is_empty()).then(|| self.reserve_text_section(&mut text_segment, "__objc_methname", exe.objc_method_names.len(), 2, SectionFlags::new(SectionType::CStringLiterals, 0)));
 
@@ -719,7 +721,7 @@ impl Linker for MachOLinker {
             }
         );
         let text_section_offset = self.get_section_offset(text_section);
-        let entry_point_file_offset = self.get_section_offset(text_section) + exe.code.func_offset(main_func);
+        let entry_point_file_offset = self.get_section_offset(text_section) + exe_code_layout.func_offset(main_func);
         local_symbols.push(
             Symbol {
                 symbol: "_main".to_string(),
@@ -1018,7 +1020,7 @@ impl Linker for MachOLinker {
         }
 
         let cstring_section_offset = cstring_section.map(|section| self.get_section_offset(section));
-        let final_code = exe.code.perform_fixups(self.get_section_offset(text_section), |fixup| {
+        let final_code = exe.code.perform_fixups(&exe_code_layout, self.get_section_offset(text_section), |fixup| {
             match exe.fixup_locations[fixup] {
                 MachOFixupLocation::GotEntry(got_entry_id) => (got_begin + got_entry_id.index() * 8, Indirection::Direct),
                 MachOFixupLocation::ObjcSelectorId(id) => (objc_selrefs_begin + id.index() * 8, Indirection::Direct),

@@ -628,7 +628,7 @@ impl Driver {
                                 let function_sigs = self.mir.function_sigs.pin();
                                 let signature = function_sigs.get(&func).unwrap();
                                 assert_eq!(arguments.len(), signature.ty.param_tys.len());
-                                b.abi.lower_call(&signature.ty, &[]);
+                                let lowering = b.abi.lower_call(&signature.ty, &[]);
                             },
                             ref call => todo!("{:?}", call),
                         }
