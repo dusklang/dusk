@@ -1,11 +1,11 @@
 use arbitrary_int::traits::Integer;
-use arbitrary_int::u12;
+use arbitrary_int::{i21, u2, u12, u19};
 #[cfg(target_arch="aarch64")]
 use libc::{pthread_jit_write_protect_np, c_void, size_t};
 
 use crate::backend::{CodeBlob, Indirection};
 use crate::linker::exe::{Fixup, FixupLocationId};
-use crate::lir::arm64::{Arm64Reg, DataSize};
+use crate::lir::arm64::{Arm64Reg, BranchOffset26, DataSize, MemoryOffset12, PairAccessOffsetImmediate};
 use crate::lir::func::{PhysicalRegister, RegisterClass};
 use crate::util::narrow;
 
@@ -279,41 +279,40 @@ impl Arm64Encoder {
         self.push(instr);
     }
 
-    fn adr_impl(&mut self, l_shift_by_12: bool, dest: Reg, imm: i32) {
-        assert!((-1048576..=1048575).contains(&imm));
+    fn adr_impl(&mut self, l_shift_by_12: bool, dest: Reg, imm: i21) {
+        let bits = imm.to_bits();
+        let lo = u2::extract_u32(bits, 0);
+        let hi = u19::extract_u32(bits, 2);
 
         let mut instr = InstrEncoder::new();
 
         instr.push_value_of_size(l_shift_by_12 as u32, 1);
-        instr.push_value_of_size((imm & 0b11) as u32, 2);
+
+        instr.push_int(lo);
         instr.push_value_of_size(0x10, 5);
-        instr.push_value_of_size(((imm >> 2) & 0x0007_FFFF) as u32, 19);
+        instr.push_int(hi);
         instr.push_reg(dest);
 
         self.push(instr);
     }
 
-    pub fn adrp(&mut self, dest: Reg, imm: i32) {
+    pub fn adrp(&mut self, dest: Reg, imm: i21) {
         self.adr_impl(true, dest, imm)
     }
 
-    pub fn adr(&mut self, dest: Reg, imm: i32) {
+    pub fn adr(&mut self, dest: Reg, imm: i21) {
         self.adr_impl(false, dest, imm)
     }
 
-    fn access_pair_impl(&mut self, bits64: bool, mode: PairAddressingMode, is_load: bool, val1: Reg, val2: Reg, addr: impl Into<RegOrSp>, imm: i16) {
-        let fac = 4 << (bits64 as i16);
-        assert!((-64 * fac..=63 * fac).contains(&imm) && imm % fac == 0);
-        let imm7 = imm / fac;
-
+    fn access_pair_impl(&mut self, mode: PairAddressingMode, is_load: bool, val1: Reg, val2: Reg, addr: impl Into<RegOrSp>, imm: PairAccessOffsetImmediate) {
         let mut instr = InstrEncoder::new();
 
         // 64-bit
-        instr.push_value_of_size(bits64 as u32, 1);
+        instr.push_value_of_size(imm.width.is_64_bit() as u32, 1);
         instr.push_value_of_size(10, 5);
         instr.push_value_of_size(mode as u32, 3);
         instr.push_value_of_size(is_load as u32, 1);
-        instr.push_value_of_size((imm7 as u16 & 0x7f) as u32, 7);
+        instr.push_int(imm.immediate);
         instr.push_reg(val2);
         instr.push_reg(addr.into());
         instr.push_reg(val1);
@@ -321,140 +320,97 @@ impl Arm64Encoder {
         self.push(instr);
     }
 
-    pub fn stp64(&mut self, mode: PairAddressingMode, src1: Reg, src2: Reg, dest_addr: impl Into<RegOrSp>, imm: i16) {
-        self.access_pair_impl(true, mode, false, src1, src2, dest_addr, imm);
+    pub fn stp(&mut self, mode: PairAddressingMode, src1: Reg, src2: Reg, dest_addr: impl Into<RegOrSp>, imm: PairAccessOffsetImmediate) {
+        self.access_pair_impl(mode, false, src1, src2, dest_addr, imm);
     }
 
-    pub fn stp32(&mut self, mode: PairAddressingMode, src1: Reg, src2: Reg, dest_addr: impl Into<RegOrSp>, imm: i16) {
-        self.access_pair_impl(false, mode, false, src1, src2, dest_addr, imm);
-    }
-
-    pub fn ldp64(&mut self, mode: PairAddressingMode, dest1: Reg, dest2: Reg, src_addr: impl Into<RegOrSp>, imm: i16) {
-        self.access_pair_impl(true, mode, true, dest1, dest2, src_addr, imm);
-    }
-
-    pub fn ldp32(&mut self, mode: PairAddressingMode, dest1: Reg, dest2: Reg, src_addr: impl Into<RegOrSp>, imm: i16) {
-        self.access_pair_impl(false, mode, true, dest1, dest2, src_addr, imm);
+    pub fn ldp(&mut self, mode: PairAddressingMode, dest1: Reg, dest2: Reg, src_addr: impl Into<RegOrSp>, imm: PairAccessOffsetImmediate) {
+        self.access_pair_impl(mode, true, dest1, dest2, src_addr, imm);
     }
 
     // used for str & ldr with unsigned offsets
-    fn mem_access_reg_impl(&mut self, size: DataSize, opc: u32, reg: RegOrZero, addr: impl Into<RegOrSp>, imm: u16) {
-        let fac = 1u32 << (size as u32);
-        assert!((imm as u32).is_multiple_of(fac));
-        let imm12 = imm as u32 / fac;
-        assert!(imm12 <= 4095);
-
-        assert!(opc.bit_width() <= 2, "invalid opcode");
-
+    fn mem_access_reg_impl(&mut self, opc: u2, reg: RegOrZero, addr: impl Into<RegOrSp>, offset: MemoryOffset12) {
         let mut instr = InstrEncoder::new();
 
-        instr.push_value_of_size(size as u32, 2);
+        instr.push_value_of_size(offset.size() as u32, 2);
         instr.push_value_of_size(0x39, 6);
-        instr.push_value_of_size(opc, 2);
-        instr.push_value_of_size(imm12, 12);
+        instr.push_int(opc);
+        instr.push_int(offset.encoding());
         instr.push_reg(addr.into());
         instr.push_reg(reg);
 
         self.push(instr);
     }
 
-    pub fn str64(&mut self, src: impl Into<RegOrZero>, dest_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits64, 0b00, src.into(), dest_addr, imm);
+    pub fn str(&mut self, src: impl Into<RegOrZero>, dest_addr: impl Into<RegOrSp>, offset: MemoryOffset12) {
+        self.mem_access_reg_impl(u2::new(0b00), src.into(), dest_addr, offset);
     }
 
-    pub fn str32(&mut self, src: impl Into<RegOrZero>, dest_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits32, 0b00, src.into(), dest_addr, imm);
+    pub fn ldr(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, offset: MemoryOffset12) {
+        self.mem_access_reg_impl(u2::new(0b01), dest.into(), src_addr, offset);
     }
 
-    pub fn str16(&mut self, src: impl Into<RegOrZero>, dest_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits16, 0b00, src.into(), dest_addr, imm);
+    pub fn ldrs64(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, offset: MemoryOffset12) {
+        if matches!(offset.size(), DataSize::Bits64) {
+            self.ldr(dest, src_addr, offset);
+        } else {
+            self.mem_access_reg_impl(u2::new(0b10), dest.into(), src_addr, offset);
+        }
     }
 
-    pub fn str8(&mut self, src: impl Into<RegOrZero>, dest_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits8, 0b00, src.into(), dest_addr, imm);
+    pub fn ldrs32(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, offset: MemoryOffset12) {
+        debug_assert!(!matches!(offset.size(), DataSize::Bits64), "can't encode a signed 64-bit load into a 32-bit register");
+        if matches!(offset.size(), DataSize::Bits64) {
+            self.ldr(dest, src_addr, offset);
+        } else {
+            self.mem_access_reg_impl(u2::new(0b11), dest.into(), src_addr, offset);
+        }
     }
 
-    pub fn ldr64(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits64, 0b01, dest.into(), src_addr, imm);
-    }
-
-    pub fn ldr32(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits32, 0b01, dest.into(), src_addr, imm);
-    }
-
-    pub fn ldr16(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits16, 0b01, dest.into(), src_addr, imm);
-    }
-
-    pub fn ldr8(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits8, 0b01, dest.into(), src_addr, imm);
-    }
-
-    pub fn ldrs8_32(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits8, 0b11, dest.into(), src_addr, imm);
-    }
-
-    pub fn ldrs8_64(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits8, 0b10, dest.into(), src_addr, imm);
-    }
-
-    pub fn ldrs16_32(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits16, 0b11, dest.into(), src_addr, imm);
-    }
-
-    pub fn ldrs16_64(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits16, 0b10, dest.into(), src_addr, imm);
-    }
-
-    pub fn ldrs32_64(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, imm: u16) {
-        self.mem_access_reg_impl(DataSize::Bits32, 0b10, dest.into(), src_addr, imm);
-    }
-
-    fn mov_wide_impl(&mut self, bits64: bool, opcode: u32, dest: Reg, imm: u16, shift_amount: u8) {
+    fn mov_wide_impl(&mut self, bits64: bool, opcode: u2, dest: Reg, imm: u16, shift_amount: u8) {
         let num_chunks = if bits64 {
             4
         } else {
             2
         };
         assert!(shift_amount.is_multiple_of(16) && (shift_amount / 16) < num_chunks);
-        assert!(opcode < 4);
 
         let mut instr = InstrEncoder::new();
 
         // 64-bit
         instr.push_value_of_size(bits64 as u32, 1);
 
-        instr.push_value_of_size(opcode, 2);
+        instr.push_int(opcode);
         instr.push_value_of_size(0x25, 6);
         instr.push_value_of_size(shift_amount as u32 / 16, 2);
-        instr.push_value_of_size(imm as u32, 16);
+        instr.push_int(imm);
         instr.push_reg(dest);
 
         self.push(instr);
     }
 
     pub fn movz64(&mut self, dest: Reg, imm: u16, shift_amount: u8) {
-        self.mov_wide_impl(true, 2, dest, imm, shift_amount);
+        self.mov_wide_impl(true, u2::new(2), dest, imm, shift_amount);
     }
 
     pub fn movz32(&mut self, dest: Reg, imm: u16, shift_amount: u8) {
-        self.mov_wide_impl(false, 2, dest, imm, shift_amount);
+        self.mov_wide_impl(false, u2::new(2), dest, imm, shift_amount);
     }
 
     pub fn movk64(&mut self, dest: Reg, imm: u16, shift_amount: u8) {
-        self.mov_wide_impl(true, 3, dest, imm, shift_amount);
+        self.mov_wide_impl(true, u2::new(3), dest, imm, shift_amount);
     }
 
     pub fn movk32(&mut self, dest: Reg, imm: u16, shift_amount: u8) {
-        self.mov_wide_impl(false, 3, dest, imm, shift_amount);
+        self.mov_wide_impl(false, u2::new(3), dest, imm, shift_amount);
     }
 
     pub fn movn64(&mut self, dest: Reg, imm: u16, shift_amount: u8) {
-        self.mov_wide_impl(true, 0, dest, imm, shift_amount);
+        self.mov_wide_impl(true, u2::new(0), dest, imm, shift_amount);
     }
 
     pub fn movn32(&mut self, dest: Reg, imm: u16, shift_amount: u8) {
-        self.mov_wide_impl(false, 0, dest, imm, shift_amount);
+        self.mov_wide_impl(false, u2::new(0), dest, imm, shift_amount);
     }
 
     pub fn macro_mov64_abs(&mut self, dest: Reg, value: u64) {
@@ -491,14 +447,10 @@ impl Arm64Encoder {
         self.mov_reg_impl(false, dest, src.into());
     }
 
-    pub fn bl(&mut self, offset: i32) {
-        assert!((-134217728..=134217724).contains(&offset) && offset % 4 == 0);
-        let imm26 = ((offset / 4) as u32) & 0x03FF_FFFF;
-
+    pub fn bl(&mut self, offset: BranchOffset26) {
         let mut instr = InstrEncoder::new();
         instr.push_value_of_size(0x25, 6);
-
-        instr.push_value_of_size(imm26, 26);
+        instr.push_int(offset.encoding());
 
         self.push(instr);
     }
@@ -582,9 +534,9 @@ impl CodeBlob for Arm64Encoder {
             let page_offset = (fixup_addr >> 12) as i64 - (code_addr >> 12) as i64;
 
             let mut fixed_up_code = Arm64Encoder::new();
-            fixed_up_code.adrp(fixup.dest, page_offset.try_into().unwrap());
+            fixed_up_code.adrp(fixup.dest, narrow(page_offset).unwrap());
             match indirection {
-                Indirection::Direct => fixed_up_code.ldr64(fixup.dest, fixup.dest, (fixup_addr & page_mask).try_into().unwrap()),
+                Indirection::Direct => fixed_up_code.ldr(fixup.dest, fixup.dest, MemoryOffset12::new(DataSize::Bits64, (fixup_addr & page_mask).try_into().unwrap())),
                 Indirection::Indirect => fixed_up_code.add64_imm(false, fixup.dest, fixup.dest, narrow(fixup_addr & page_mask).unwrap()),
             }
             self.data[fixup.offset..][..8].copy_from_slice(fixed_up_code.get_bytes());

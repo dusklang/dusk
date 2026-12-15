@@ -1235,6 +1235,8 @@ impl Driver {
     fn generate_thunk(&self, func: &ExternFunction, func_address: i64, arg_tys: &[Type]) -> region::Allocation {
         use arbitrary_int::u12;
 
+        use crate::lir::arm64::{PairAccessOffsetImmediate, DataSize, MemoryOffset12};
+
         let mut thunk = Arm64Encoder::new();
 
         let mut needed_stack_space = 32u16; // args (8 + 8), fp (8), lr (8)
@@ -1250,11 +1252,10 @@ impl Driver {
 
         // Prologue
         thunk.sub64_imm(false, Reg::SP, Reg::SP, u12::try_new(needed_stack_space).unwrap());
-        thunk.stp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, (needed_stack_space - 16).try_into().unwrap());
+        thunk.stp(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, PairAccessOffsetImmediate::try_new(crate::lir::arm64::IntWidth::W64, (needed_stack_space - 16).try_into().unwrap()).unwrap());
         thunk.add64_imm(false, Reg::FP, Reg::SP, u12::try_new(needed_stack_space - 16).unwrap());
-        thunk.str64(Reg::R0, Reg::SP, needed_stack_space - 24);
-        thunk.str64(Reg::R1, Reg::SP, needed_stack_space - 32);
-
+        thunk.str(Reg::R0, Reg::SP, MemoryOffset12::new(DataSize::Bits64, (needed_stack_space - 24).into()));
+        thunk.str(Reg::R1, Reg::SP, MemoryOffset12::new(DataSize::Bits64, (needed_stack_space - 32).into()));
 
         // Using an array here is kind of dumb, but whatever.
         let gprs = [Reg::R0, Reg::R1, Reg::R2, Reg::R3, Reg::R4, Reg::R5, Reg::R6, Reg::R7];
@@ -1265,10 +1266,10 @@ impl Driver {
         // Pass arguments
 
         // x8 = addr of arguments array;
-        thunk.ldr64(Reg::R8, Reg::SP, needed_stack_space - 24);
+        thunk.ldr(Reg::R8, Reg::SP, MemoryOffset12::new(DataSize::Bits64, (needed_stack_space - 24).into()));
         for (i, ty) in arg_tys.iter().enumerate() {
             // x9 = addr of current argument;
-            thunk.ldr64(Reg::R9, Reg::R8, (8_usize * i).try_into().unwrap());
+            thunk.ldr(Reg::R9, Reg::R8, MemoryOffset12::new(DataSize::Bits64, (8_usize * i).try_into().unwrap()));
             match ty {
                 Type::Int { width, .. } => {
                     let reg = if i < func.ty.param_tys.len() {
@@ -1281,17 +1282,18 @@ impl Driver {
                         // C variadic argument
                         Reg::R9
                     };
-                    match width {
+                    let size = match width {
                         IntWidth::Pointer | IntWidth::W64 => {
                             assert_eq!(self.arch.pointer_size(), 64);
-                            thunk.ldr64(reg, Reg::R9, 0);
+                            DataSize::Bits64
                         },
-                        IntWidth::W32 => thunk.ldr32(reg, Reg::R9, 0),
-                        IntWidth::W16 => thunk.ldr16(reg, Reg::R9, 0),
-                        IntWidth::W8 => thunk.ldr8(reg, Reg::R9, 0),
-                    }
+                        IntWidth::W32 => DataSize::Bits32,
+                        IntWidth::W16 => DataSize::Bits16,
+                        IntWidth::W8 => DataSize::Bits8,
+                    };
+                    thunk.ldr(reg, Reg::R9, MemoryOffset12::new(size, 0));
                     if i >= func.ty.param_tys.len() {
-                        thunk.str64(reg, Reg::SP, stack_offset);
+                        thunk.str(reg, Reg::SP, MemoryOffset12::new(DataSize::Bits64, stack_offset.into()));
                         stack_offset += 8;
                     }
                 },
@@ -1307,9 +1309,9 @@ impl Driver {
                         // C variadic argument
                         Reg::R9
                     };
-                    thunk.ldr64(reg, Reg::R9, 0);
+                    thunk.ldr(reg, Reg::R9, MemoryOffset12::new(DataSize::Bits64, 0));
                     if i >= func.ty.param_tys.len() {
-                        thunk.str64(reg, Reg::SP, stack_offset);
+                        thunk.str(reg, Reg::SP, MemoryOffset12::new(DataSize::Bits64, stack_offset.into()));
                         stack_offset += 8;
                     }
                 },
@@ -1325,29 +1327,31 @@ impl Driver {
         match *func.ty.return_ty {
             Type::Int { width, .. } => {
                 // x8 = addr of return value;
-                thunk.ldr64(Reg::R8, Reg::SP, needed_stack_space - 32);
-                match width {
+                thunk.ldr(Reg::R8, Reg::SP, MemoryOffset12::new(DataSize::Bits64, (needed_stack_space - 32).into()));
+                let size = match width {
                     IntWidth::Pointer | IntWidth::W64 => {
                         assert_eq!(self.arch.pointer_size(), 64);
-                        thunk.str64(Reg::R0, Reg::R8, 0);
+                        DataSize::Bits64
                     },
-                    IntWidth::W32 => thunk.str32(Reg::R0, Reg::R8, 0),
-                    IntWidth::W16 => thunk.str16(Reg::R0, Reg::R8, 0),
-                    IntWidth::W8 => thunk.str8(Reg::R0, Reg::R8, 0),
-                }
+                    IntWidth::W32 => DataSize::Bits32,
+                    IntWidth::W16 => DataSize::Bits16,
+                    IntWidth::W8 => DataSize::Bits8,
+                };
+                thunk.str(Reg::R0, Reg::R8, MemoryOffset12::new(size, 0));
             },
             Type::Pointer(_) => {
                 // x8 = addr of return value;
-                thunk.ldr64(Reg::R8, Reg::SP, needed_stack_space - 32);
+
+                thunk.ldr(Reg::R8, Reg::SP, MemoryOffset12::new(DataSize::Bits64, (needed_stack_space - 32).into()));
                 assert_eq!(self.arch.pointer_size(), 64);
-                thunk.str64(Reg::R0, Reg::R8, 0);
+                thunk.str(Reg::R0, Reg::R8, MemoryOffset12::new(DataSize::Bits64, 0));
             },
             Type::Void => {},
             _ => todo!(),
         }
 
         // Epilogue
-        thunk.ldp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, (needed_stack_space - 16).try_into().unwrap());
+        thunk.ldp(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, PairAccessOffsetImmediate::try_new(crate::lir::arm64::IntWidth::W64, (needed_stack_space - 16).try_into().unwrap()).unwrap());
         thunk.add64_imm(false, Reg::SP, Reg::SP, u12::try_new(needed_stack_space).unwrap());
         thunk.ret(Reg::LR);
 

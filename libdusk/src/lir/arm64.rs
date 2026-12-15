@@ -1,7 +1,8 @@
 use std::{assert_matches, mem};
 use std::collections::{HashMap, HashSet};
 
-use arbitrary_int::u12;
+use arbitrary_int::traits::Integer;
+use arbitrary_int::{i7, i26, u12};
 use dusk_proc_macros::display_adapter;
 
 use crate::driver::Driver;
@@ -11,6 +12,7 @@ use crate::linker::exe::{Exe, ExeFuncId};
 use crate::lir::cursor::{Cursor, CursorMut};
 use crate::lir::func::{BlockId, DefOperand, Function, InstrId, LirInstr, OperandConstraint, OperandId, OperandKind, OperandPos, OperandRegistrar, PhysicalRegister, Register, RegisterClass, FrameSlotId, UseOperand, VirtualRegister};
 use crate::target::OperatingSystem;
+use crate::util::narrow;
 use crate::{mir, ty};
 use crate::mir::cursor::Cursor as _;
 use crate::ty::{FunctionType, Type};
@@ -240,6 +242,84 @@ impl LirInstr for Arm64Instr {
 pub enum IntWidth {
     W32,
     W64,
+}
+
+impl IntWidth {
+    pub const fn is_64_bit(self) -> bool { matches!(self, IntWidth::W64) }
+    pub const fn is_32_bit(self) -> bool { matches!(self, IntWidth::W32) }
+}
+
+pub struct PairAccessOffsetImmediate {
+    pub width: IntWidth,
+    pub immediate: i7,
+}
+
+impl PairAccessOffsetImmediate {
+    pub fn try_new(width: IntWidth, immediate: i16) -> Option<PairAccessOffsetImmediate> {
+        let fac = 4 << (matches!(width, IntWidth::W64) as i16);
+        if !(-64 * fac..=63 * fac).contains(&immediate) || immediate % fac != 0 {
+            return None;
+        }
+        let immediate: i7 = narrow(immediate / fac)?;
+        Some(
+            PairAccessOffsetImmediate {
+                width,
+                immediate,
+            }
+        )
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct BranchOffset26(i26);
+
+impl BranchOffset26 {
+    pub fn try_new(offset: i32) -> Option<BranchOffset26> {
+        if offset % 4 != 0 {
+            return None;
+        }
+        let offset = narrow(offset / 4)?;
+        Some(BranchOffset26(offset))
+    }
+
+    pub fn encoding(self) -> i26 {
+        self.0
+    }
+
+    pub fn value(self) -> i32 {
+        self.0.as_i32() * 4
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct MemoryOffset12 {
+    size: DataSize,
+    encoding: u12,
+}
+
+impl MemoryOffset12 {
+    pub fn try_new(size: DataSize, offset: u32) -> Option<MemoryOffset12> {
+        let fac = 1u32 << (size as u32);
+        if !offset.is_multiple_of(fac) {
+            return None;
+        }
+        Some(
+            MemoryOffset12 {
+                size,
+                encoding: narrow(offset / fac)?,
+            }
+        )
+    }
+
+    pub fn new(size: DataSize, offset: u32) -> MemoryOffset12 {
+        Self::try_new(size, offset).unwrap()
+    }
+
+    pub fn size(self) -> DataSize { self.size }
+    pub fn encoding(self) -> u12 { self.encoding }
+    pub fn offset(self) -> u32 {
+        self.encoding.as_u32() << (self.size as u32)
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -1127,13 +1207,13 @@ impl Driver {
             Arm64Instr::SubImmediate { width, src, ref dest, immediate, l_shift_immediate_by_12 } => {
                 write!(f, "sub {}, {}, #{}", self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_register(func, src.reg(), width), immediate)?;
                 if l_shift_immediate_by_12 {
-                    write!(f, ", LSL #12")?;
+                    write!(f, ", lsl #12")?;
                 }
             },
             Arm64Instr::AddImmediate { width, src, ref dest, immediate, l_shift_immediate_by_12 } => {
                 write!(f, "add {}, {}, #{}", self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_register(func, src.reg(), width), immediate)?;
                 if l_shift_immediate_by_12 {
-                    write!(f, ", LSL #12")?;
+                    write!(f, ", lsl #12")?;
                 }
             },
             Arm64Instr::Stp { width, src1, src2, location, immediate, addressing_mode } => {
