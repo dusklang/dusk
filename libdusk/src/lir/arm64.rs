@@ -53,6 +53,9 @@ impl Arm64Reg {
     pub const R29: PhysicalRegister = PhysicalRegister { num: 29, class: RegisterClass::Int };
     pub const R30: PhysicalRegister = PhysicalRegister { num: 30, class: RegisterClass::Int };
 
+    pub const FP:   PhysicalRegister = PhysicalRegister { num: 29, class: RegisterClass::Int };
+    pub const LR:   PhysicalRegister = PhysicalRegister { num: 30, class: RegisterClass::Int };
+
     pub const SP:   PhysicalRegister = PhysicalRegister { num: 31, class: RegisterClass::Int };
     pub const ZERO: PhysicalRegister = PhysicalRegister { num: 32, class: RegisterClass::Int };
 }
@@ -174,19 +177,17 @@ pub enum Arm64Instr {
     },
 
     Stp {
-        width: IntWidth,
         src1: UseOperand,
         src2: UseOperand,
         location: UseOperand,
-        immediate: i16,
+        offset: PairAccessOffsetImmediate,
         addressing_mode: PairAddressingMode,
     },
     Ldp {
-        width: IntWidth,
         dest1: DefOperand,
         dest2: DefOperand,
         location: UseOperand,
-        immediate: i16,
+        offset: PairAccessOffsetImmediate,
         addressing_mode: PairAddressingMode,
     },
 }
@@ -249,15 +250,16 @@ impl IntWidth {
     pub const fn is_32_bit(self) -> bool { matches!(self, IntWidth::W32) }
 }
 
+#[derive(Copy, Clone)]
 pub struct PairAccessOffsetImmediate {
-    pub width: IntWidth,
-    pub immediate: i7,
+    width: IntWidth,
+    immediate: i7,
 }
 
 impl PairAccessOffsetImmediate {
     pub fn try_new(width: IntWidth, immediate: i16) -> Option<PairAccessOffsetImmediate> {
-        let fac = 4 << (matches!(width, IntWidth::W64) as i16);
-        if !(-64 * fac..=63 * fac).contains(&immediate) || immediate % fac != 0 {
+        let fac = 4 << (width.is_64_bit() as i16);
+        if immediate % fac != 0 {
             return None;
         }
         let immediate: i7 = narrow(immediate / fac)?;
@@ -267,6 +269,13 @@ impl PairAccessOffsetImmediate {
                 immediate,
             }
         )
+    }
+
+    pub fn width(self) -> IntWidth { self.width }
+    pub fn encoding(self) -> i7 { self.immediate }
+    pub fn offset(self) -> i16 {
+        let fac = 4 << (self.width.is_64_bit() as i16);
+        self.immediate.as_i16() * fac
     }
 }
 
@@ -286,7 +295,7 @@ impl BranchOffset26 {
         self.0
     }
 
-    pub fn value(self) -> i32 {
+    pub fn offset(self) -> i32 {
         self.0.as_i32() * 4
     }
 }
@@ -510,6 +519,12 @@ struct ParamStackCopy {
     dest: DefOperand,
 }
 
+#[derive(Default)]
+struct StackLayout {
+    frame_size: usize,
+    slot_offsets: IndexVec<FrameSlotId, usize>
+}
+
 impl PlatformAbi {
     fn lower_call(self, signature: &FunctionType, c_variadic_arg_tys: &[Type]) -> FunctionCallLowering {
         let mut lowerer = FunctionCallLowerer::default();
@@ -537,6 +552,37 @@ impl PlatformAbi {
 
     fn lower_signature(self, signature: &FunctionType) -> FunctionSignatureLowering {
         self.lower_call(signature, &[]).signature
+    }
+
+    fn layout_stack(self, func: &Function<Arm64Instr>) -> StackLayout {
+        // Layout each stack slot in terms of how far away it is from the top of our frame. i.e.
+        // if the first slot's size and alignment is 4 bytes, and frame pointers are used for this
+        // function, then it will go in fp - 4 (or equivalently, sp + frame_size - 4)
+        let mut slot_offsets = IndexVec::<FrameSlotId, usize>::new();
+        let mut frame_size = 0usize;
+
+        for (slot_id, slot) in func.frame_slots.iter_enumerated() {
+            frame_size = frame_size.next_multiple_of(slot.align) + slot.size;
+            slot_offsets.push_at(slot_id, frame_size);
+        }
+        frame_size = frame_size.next_multiple_of(16);
+
+        StackLayout { frame_size, slot_offsets }
+    }
+
+    fn generate_prologue(self, cursor: &mut CursorMut<Arm64Instr>, layout: &StackLayout) {
+        let imm = narrow(layout.frame_size + 16).unwrap();
+        cursor.insert_instr_before_cur(Arm64Instr::SubImmediate { width: IntWidth::W64, dest: DefOperand::from_physical(Arm64Reg::SP), src: UseOperand::new(Arm64Reg::SP), immediate: imm, l_shift_immediate_by_12: false });
+        cursor.insert_instr_before_cur(Arm64Instr::Stp {
+            src1: UseOperand::new(Arm64Reg::FP),
+            src2: UseOperand::new(Arm64Reg::LR),
+            location: UseOperand::new(Arm64Reg::SP),
+            offset: PairAccessOffsetImmediate::try_new(IntWidth::W64, layout.frame_size.try_into().unwrap()).unwrap(),
+            addressing_mode: PairAddressingMode::SignedOffset,
+        });
+        cursor.insert_instr_before_cur(Arm64Instr::AddImmediate { width: IntWidth::W64, dest: DefOperand::from_physical(Arm64Reg::FP), src: UseOperand::new(Arm64Reg::SP), immediate: narrow(layout.frame_size).unwrap(), l_shift_immediate_by_12: false });
+
+        cursor.remove_instr();
     }
 }
 
@@ -991,6 +1037,19 @@ impl Driver {
             }
         }
 
+        let stack_layout = b.abi.layout_stack(&b.func);
+        let mut cursor = b.func.make_cursor_mut();
+        while let Some(_block) = cursor.next_block() {
+            while let Some(instr) = cursor.next_instr() {
+                match cursor.func.instrs[instr] {
+                    Arm64Instr::PseudoParams(_) => {
+                        b.abi.generate_prologue(&mut cursor, &stack_layout);
+                    },
+                    _ => {},
+                }
+            }
+        }
+
         if self.output_lir {
             println!("{}", self.display_lir_function(&b.func));
         }
@@ -1216,20 +1275,20 @@ impl Driver {
                     write!(f, ", lsl #12")?;
                 }
             },
-            Arm64Instr::Stp { width, src1, src2, location, immediate, addressing_mode } => {
-                write!(f, "stp {}, {}, ", self.display_arm64_lir_register(func, src1.reg(), width), self.display_arm64_lir_register(func, src2.reg(), width))?;
+            Arm64Instr::Stp { src1, src2, location, offset, addressing_mode } => {
+                write!(f, "stp {}, {}, ", self.display_arm64_lir_register(func, src1.reg(), offset.width), self.display_arm64_lir_register(func, src2.reg(), offset.width))?;
                 match addressing_mode {
-                    PairAddressingMode::PostIndex => write!(f, "[{}], #{}", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
-                    PairAddressingMode::PreIndex => write!(f, "[{}, #{}]!", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
-                    PairAddressingMode::SignedOffset => write!(f, "[{}, #{}]", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
+                    PairAddressingMode::PostIndex => write!(f, "[{}], #{}", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?,
+                    PairAddressingMode::PreIndex => write!(f, "[{}, #{}]!", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?,
+                    PairAddressingMode::SignedOffset => write!(f, "[{}, #{}]", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?,
                 }
             },
-            Arm64Instr::Ldp { width, ref dest1, ref dest2, location, immediate, addressing_mode } => {
-                write!(f, "ldp {}, {}, ", self.display_arm64_lir_register(func, dest1.reg(), width), self.display_arm64_lir_register(func, dest2.reg(), width))?;
+            Arm64Instr::Ldp { ref dest1, ref dest2, location, offset, addressing_mode } => {
+                write!(f, "ldp {}, {}, ", self.display_arm64_lir_register(func, dest1.reg(), offset.width), self.display_arm64_lir_register(func, dest2.reg(), offset.width))?;
                 match addressing_mode {
-                    PairAddressingMode::PostIndex => write!(f, "[{}], #{}", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
-                    PairAddressingMode::PreIndex => write!(f, "[{}, #{}]!", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
-                    PairAddressingMode::SignedOffset => write!(f, "[{}, #{}]", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
+                    PairAddressingMode::PostIndex => write!(f, "[{}], #{}", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?,
+                    PairAddressingMode::PreIndex => write!(f, "[{}, #{}]!", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?,
+                    PairAddressingMode::SignedOffset => write!(f, "[{}, #{}]", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?,
                 }
             },
         };

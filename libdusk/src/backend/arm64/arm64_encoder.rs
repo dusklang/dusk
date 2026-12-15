@@ -308,11 +308,11 @@ impl Arm64Encoder {
         let mut instr = InstrEncoder::new();
 
         // 64-bit
-        instr.push_value_of_size(imm.width.is_64_bit() as u32, 1);
+        instr.push_value_of_size(imm.width().is_64_bit() as u32, 1);
         instr.push_value_of_size(10, 5);
         instr.push_value_of_size(mode as u32, 3);
         instr.push_value_of_size(is_load as u32, 1);
-        instr.push_int(imm.immediate);
+        instr.push_int(imm.encoding());
         instr.push_reg(val2);
         instr.push_reg(addr.into());
         instr.push_reg(val1);

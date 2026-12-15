@@ -9,7 +9,6 @@ use crate::lir::Function;
 use crate::lir::arm64::IntWidth;
 use crate::lir::arm64::MemoryOffset12;
 use crate::lir::arm64::PairAccessOffsetImmediate;
-use crate::lir::arm64::ParamOperand;
 use crate::lir::arm64::Arm64Instr;
 use crate::lir::arm64::DataSize;
 use crate::lir::arm64::RetOperand;
@@ -20,7 +19,6 @@ use crate::lir::func::FrameSlotId;
 use crate::mir::FuncId;
 use crate::linker::exe::*;
 use crate::target::{Arch, OperatingSystem};
-use crate::util::narrow;
 
 pub struct Arm64Backend;
 
@@ -33,7 +31,6 @@ impl Arm64Backend {
 trait PlatformAbi {
     type Instr: LirInstr;
 
-    fn generate_prologue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, params: &[ParamOperand], code: &mut Arm64Encoder);
     fn generate_epilogue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[RetOperand], code: &mut Arm64Encoder);
 
     fn generate_stack_load(&mut self, size: DataSize, is_signed: bool, dest: Reg, location: StackLocation, code: &mut Arm64Encoder);
@@ -77,13 +74,6 @@ impl<'exe> MacOSAbi<'exe> {
 
 impl<'exe> PlatformAbi for MacOSAbi<'exe> {
     type Instr = Arm64Instr;
-
-    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
-        let imm = narrow(self.frame_size + 16).unwrap();
-        code.sub64_imm(false, Reg::SP, Reg::SP, imm);
-        code.stp(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, PairAccessOffsetImmediate::try_new(IntWidth::W64, self.frame_size.try_into().unwrap()).unwrap());
-        code.add64_imm(false, Reg::FP, Reg::SP, narrow(self.frame_size).unwrap());
-    }
 
     fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
         // If this is the main function, we should return 0 despite the high-level return type being `void`.
@@ -141,10 +131,6 @@ struct WindowsAbi<'exe> {
 impl<'exe> PlatformAbi for WindowsAbi<'exe> {
     type Instr = Arm64Instr;
 
-    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
-        code.stp(PairAddressingMode::PreIndex, Reg::FP, Reg::LR, Reg::SP, PairAccessOffsetImmediate::try_new(IntWidth::W64, -self.frame_size).unwrap());
-        code.mov64(Reg::FP, Reg::SP);
-    }
     fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
         // If this is the main function, we should return 0 despite the high-level return type being `void`.
         if self.is_main {
@@ -203,10 +189,6 @@ struct LinuxAbi<'exe> {
 impl<'exe> PlatformAbi for LinuxAbi<'exe> {
     type Instr = Arm64Instr;
 
-    fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
-        code.stp(PairAddressingMode::PreIndex, Reg::R29, Reg::R30, Reg::SP, PairAccessOffsetImmediate::try_new(IntWidth::W64, -16).unwrap());
-        code.mov64(Reg::R29, Reg::SP);
-    }
     fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
         // If this is the main function, we should call exit_group().
         if self.is_main {
@@ -277,7 +259,6 @@ impl Backend for Arm64Backend {
         cursor.goto_top(func.entry_block().unwrap());
         while let Some(instr) = cursor.next_instr() {
             match func.instrs[instr] {
-                Arm64Instr::PseudoParams(ref params) => abi.generate_prologue(d, func, params, &mut code),
                 Arm64Instr::PseudoRet(ref operands) => abi.generate_epilogue(d, func, operands, &mut code),
                 Arm64Instr::PseudoCall(callee_func, _, _) => {
                     abi.generate_call(callee_func, &mut code);
@@ -331,19 +312,19 @@ impl Backend for Arm64Backend {
                         lir::arm64::IntWidth::W64 => code.add64_imm(l_shift_immediate_by_12, dest, src, immediate),
                     }
                 },
-                Arm64Instr::Stp { width, src1, src2, location, immediate, addressing_mode } => {
+                Arm64Instr::Stp { src1, src2, location, offset, addressing_mode } => {
                     let src1 = src1.reg().as_physical().unwrap().try_into().unwrap();
                     let src2 = src2.reg().as_physical().unwrap().try_into().unwrap();
                     let location: RegOrSp = location.reg().as_physical().unwrap().try_into().unwrap();
-                    code.stp(addressing_mode.into(), src1, src2, location, PairAccessOffsetImmediate::try_new(width, immediate).unwrap());
+                    code.stp(addressing_mode.into(), src1, src2, location, offset);
                 },
-                Arm64Instr::Ldp { width, ref dest1, ref dest2, location, immediate, addressing_mode } => {
+                Arm64Instr::Ldp { ref dest1, ref dest2, location, offset, addressing_mode } => {
                     let dest1 = dest1.reg().as_physical().unwrap().try_into().unwrap();
                     let dest2 = dest2.reg().as_physical().unwrap().try_into().unwrap();
                     let location: RegOrSp = location.reg().as_physical().unwrap().try_into().unwrap();
-                    code.ldp(addressing_mode.into(), dest1, dest2, location, PairAccessOffsetImmediate::try_new(width, immediate).unwrap());
+                    code.ldp(addressing_mode.into(), dest1, dest2, location, offset);
                 },
-                Arm64Instr::PseudoMovImmediate32 { .. } | Arm64Instr::PseudoMovImmediate64 { .. } => unreachable!("internal compiler error: this pseudo-instruction should have been replaced"),
+                Arm64Instr::PseudoMovImmediate32 { .. } | Arm64Instr::PseudoMovImmediate64 { .. } | Arm64Instr::PseudoParams { .. } => unreachable!("internal compiler error: this pseudo-instruction should have been replaced"),
             }
         }
 
