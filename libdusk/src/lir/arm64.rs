@@ -147,6 +147,21 @@ pub enum Arm64Instr {
         src: UseOperand,
         dest: DefOperand,
     },
+
+    SubImmediate {
+        width: IntWidth,
+        dest: DefOperand,
+        src: UseOperand,
+        immediate: u16,
+        l_shift_immediate_by_12: bool,
+    },
+    AddImmediate {
+        width: IntWidth,
+        dest: DefOperand,
+        src: UseOperand,
+        immediate: u16,
+        l_shift_immediate_by_12: bool,
+    },
 }
 
 impl LirInstr for Arm64Instr {
@@ -178,7 +193,7 @@ impl LirInstr for Arm64Instr {
                 let read = registrar.add_use(src);
                 registrar.add_def_with_reuse(dest, read);
             },
-            Arm64Instr::Mov { src, dest, .. } => {
+            Arm64Instr::Mov { src, dest, .. } | Arm64Instr::SubImmediate { src, dest, .. } | Arm64Instr::AddImmediate { src, dest, .. } => {
                 registrar.add_use(src);
                 registrar.add_def(dest);
             },
@@ -1073,6 +1088,18 @@ impl Driver {
 
             Arm64Instr::Mov { width, src, ref dest } => {
                 write!(f, "mov {}, {}", self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_register(func, src.reg(), width))?;
+            },
+            Arm64Instr::SubImmediate { width, src, ref dest, immediate, l_shift_immediate_by_12 } => {
+                write!(f, "sub {}, {}, #{}", self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_register(func, src.reg(), width), immediate)?;
+                if l_shift_immediate_by_12 {
+                    write!(f, ", LSL #12")?;
+                }
+            },
+            Arm64Instr::AddImmediate { width, src, ref dest, immediate, l_shift_immediate_by_12 } => {
+                write!(f, "add {}, {}, #{}", self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_register(func, src.reg(), width), immediate)?;
+                if l_shift_immediate_by_12 {
+                    write!(f, ", LSL #12")?;
+                }
             },
         };
         Ok(())

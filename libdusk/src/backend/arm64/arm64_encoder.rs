@@ -213,13 +213,12 @@ impl Arm64Encoder {
         self.data.extend(encoder.get_instr().to_le_bytes());
     }
 
-    pub fn sub64_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u16) {
+    fn sub_imm_impl(&mut self, bits64: bool, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u16) {
         assert!(subtrahend < (1 << 12));
 
         let mut instr = InstrEncoder::new();
 
-        // 64-bit
-        instr.push_value_of_size(1, 1);
+        instr.push_value_of_size(bits64 as u32, 1);
 
         instr.push_value_of_size(0xA2, 8);
         instr.push_value_of_size(l_shift_by_12 as u32, 1);
@@ -228,6 +227,14 @@ impl Arm64Encoder {
         instr.push_reg(dest.into());
 
         self.push(instr);
+    }
+
+    pub fn sub64_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u16) {
+        self.sub_imm_impl(true, l_shift_by_12, dest, minuend, subtrahend);
+    }
+
+    pub fn sub32_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u16) {
+        self.sub_imm_impl(false, l_shift_by_12, dest, minuend, subtrahend);
     }
 
     pub fn add64_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, addend1: impl Into<RegOrSp>, addend2: u16) {

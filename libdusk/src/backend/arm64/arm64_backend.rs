@@ -322,6 +322,22 @@ impl Backend for Arm64Backend {
                 Arm64Instr::PseudoStoreStack { size, src, location } => {
                     abi.generate_stack_store(size, src.reg().as_physical().unwrap().try_into().unwrap(), location, &mut code);
                 },
+                Arm64Instr::SubImmediate { width, ref dest, src, immediate, l_shift_immediate_by_12 } => {
+                    let dest: RegOrSp = dest.reg().as_physical().unwrap().try_into().unwrap();
+                    let src: RegOrSp = src.reg().as_physical().unwrap().try_into().unwrap();
+                    match width {
+                        lir::arm64::IntWidth::W32 => code.sub32_imm(l_shift_immediate_by_12, dest, src, immediate),
+                        lir::arm64::IntWidth::W64 => code.sub64_imm(l_shift_immediate_by_12, dest, src, immediate),
+                    }
+                },
+                Arm64Instr::AddImmediate { width, ref dest, src, immediate, l_shift_immediate_by_12 } => {
+                    let dest: RegOrSp = dest.reg().as_physical().unwrap().try_into().unwrap();
+                    let src: RegOrSp = src.reg().as_physical().unwrap().try_into().unwrap();
+                    match width {
+                        lir::arm64::IntWidth::W32 => code.add32_imm(l_shift_immediate_by_12, dest, src, immediate),
+                        lir::arm64::IntWidth::W64 => code.add64_imm(l_shift_immediate_by_12, dest, src, immediate),
+                    }
+                },
                 Arm64Instr::PseudoMovImmediate32 { .. } | Arm64Instr::PseudoMovImmediate64 { .. } => unreachable!("internal compiler error: this pseudo-instruction should have been replaced"),
             }
         }
