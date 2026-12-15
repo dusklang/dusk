@@ -129,11 +129,7 @@ impl<'a, T: ByteSwap, const BIG_ENDIAN: bool> ResolvedRefMut<'a, T, BIG_ENDIAN> 
 
 impl<T: ByteSwap, const BIG_ENDIAN: bool> Clone for Ref<T, BIG_ENDIAN> {
     fn clone(&self) -> Self {
-        Self {
-            addr: self.addr,
-            rva: self.rva,
-            _phantom: PhantomData,
-        }
+        *self
     }
 }
 impl<T: ByteSwap, const BIG_ENDIAN: bool> Copy for Ref<T, BIG_ENDIAN> {}

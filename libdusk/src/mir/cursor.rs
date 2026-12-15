@@ -120,16 +120,8 @@ pub trait Cursor<'func> {
 
     fn peek_next_instr(&self) -> Option<InstrId> {
         match self.position() {
-            CursorPosition::At(instr) => if let Some(next_instr) = self.instr_nodes()[instr].next() {
-                Some(next_instr)
-            } else {
-                None
-            },
-            CursorPosition::Before(block) => if let Some(first_instr) = self.blocks()[block].instrs.first() {
-                Some(first_instr)
-            } else {
-                None
-            },
+            CursorPosition::At(instr) => self.instr_nodes()[instr].next(),
+            CursorPosition::Before(block) => self.blocks()[block].instrs.first(),
             _ => None,
         }
     }
@@ -256,7 +248,7 @@ impl<'func> CursorMut<'func> for FuncCursorMut<'func> {
 
     fn replace_terminator(&mut self, new_terminator: TerminatorKind) -> Option<TerminatorKind> {
         let block = self.cur_block()?;
-        mem::replace(&mut self.func.blocks[block].terminator, Some(new_terminator))
+        self.func.blocks[block].terminator.replace(new_terminator)
     }
 
     fn make_cursor_mut<'a>(&'a mut self) -> FuncCursorMut<'a> where 'func: 'a {

@@ -1618,13 +1618,13 @@ impl Driver {
 
 impl Driver {
     pub fn type_check(&self, units: &Units, tp: &mut dyn TypeProvider, new_code: NewCode) -> Result<(), ()> {
-        tp.resize(&self, new_code);
+        tp.resize(self, new_code);
         for unit in &units.units {
             // Pass 1: propagate info down from leaves to roots
-            self.run_pass_1(&*self.mutable_state.try_read().unwrap(), &unit.items, 0, tp);
+            self.run_pass_1(&self.mutable_state.try_read().unwrap(), &unit.items, 0, tp);
 
             // Pass 2: propagate info up from roots to leaves
-            self.run_pass_2(&*self.mutable_state.try_read().unwrap(), &unit.items, tp);
+            self.run_pass_2(&self.mutable_state.try_read().unwrap(), &unit.items, tp);
 
             if self.diag.has_errors() {
                 return Err(());
@@ -1695,7 +1695,7 @@ impl Driver {
 
         for unit in &units.mock_units {
             let mut mock_tp = MockTypeProvider::new(tp);
-            self.run_pass_1(&*self.mutable_state.try_read().unwrap(), &unit.items, 0, &mut mock_tp);
+            self.run_pass_1(&self.mutable_state.try_read().unwrap(), &unit.items, 0, &mut mock_tp);
             let constraints = self.get_constraints(&mock_tp, unit.main_expr);
             let one_of = constraints
                 .one_of()
@@ -1714,7 +1714,7 @@ impl Driver {
                     let mut macro_info = None;
                     let ns = match ty {
                         Type::Mod => {
-                            self.run_pass_2(&*self.mutable_state.try_read().unwrap(), &unit.items, &mut mock_tp);
+                            self.run_pass_2(&self.mutable_state.try_read().unwrap(), &unit.items, &mut mock_tp);
                             let Ok(module) = self.eval_expr(unit.main_expr, &mock_tp) else {
                                 self.mutable_state.try_write().unwrap().tir_builder.expr_namespaces.entry(unit.main_expr).or_default().push(ExprNamespace::Error);
                                 continue;
@@ -1738,7 +1738,7 @@ impl Driver {
                             }
                         },
                         Type::Ty => {
-                            self.run_pass_2(&*self.mutable_state.try_read().unwrap(), &unit.items, &mut mock_tp);
+                            self.run_pass_2(&self.mutable_state.try_read().unwrap(), &unit.items, &mut mock_tp);
                             let Ok(ty) = self.eval_expr(unit.main_expr, &mock_tp) else {
                                 self.mutable_state.try_write().unwrap().tir_builder.expr_namespaces.entry(unit.main_expr).or_default().push(ExprNamespace::Error);
                                 continue;

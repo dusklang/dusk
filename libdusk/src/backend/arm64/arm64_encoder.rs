@@ -1,3 +1,5 @@
+use arbitrary_int::traits::Integer;
+use arbitrary_int::u12;
 #[cfg(target_arch="aarch64")]
 use libc::{pthread_jit_write_protect_np, c_void, size_t};
 
@@ -5,6 +7,7 @@ use crate::backend::{CodeBlob, Indirection};
 use crate::linker::exe::{Fixup, FixupLocationId};
 use crate::lir::arm64::{Arm64Reg, DataSize};
 use crate::lir::func::{PhysicalRegister, RegisterClass};
+use crate::util::narrow;
 
 #[cfg(target_arch="aarch64")]
 #[link(name="c")]
@@ -153,7 +156,7 @@ impl Register for RegOrSp {
 
 pub struct InstrEncoder {
     val: u32,
-    valid_bits: u32,
+    valid_bits: usize,
 }
 
 impl InstrEncoder {
@@ -164,9 +167,13 @@ impl InstrEncoder {
         }
     }
 
-    fn push_value_of_size(&mut self, value: u32, bits: u32) {
+    fn push_value_of_size(&mut self, value: u32, bits: usize) {
+        assert!(value <= ((1u64 << bits) - 1) as u32);
+        self.push_value_of_size_unchecked_range(value, bits);
+    }
+
+    fn push_value_of_size_unchecked_range(&mut self, value: u32, bits: usize) {
         assert!(self.valid_bits + bits <= 32);
-        assert!(value <= ((1 << bits as u64) - 1) as u32);
         self.val |= value << (32 - self.valid_bits - bits);
         self.valid_bits += bits;
     }
@@ -180,6 +187,11 @@ impl InstrEncoder {
         let val = self.val;
         std::mem::forget(self);
         val
+    }
+
+    fn push_int<T: Integer>(&mut self, value: T) {
+        const { assert!(T::BITS <= 32) };
+        self.push_value_of_size_unchecked_range(value.to_unsigned().as_u32(), T::BITS);
     }
 }
 
@@ -223,48 +235,44 @@ impl Arm64Encoder {
         self.data.extend(encoder.get_instr().to_le_bytes());
     }
 
-    fn sub_imm_impl(&mut self, bits64: bool, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u16) {
-        assert!(subtrahend < (1 << 12));
-
+    fn sub_imm_impl(&mut self, bits64: bool, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u12) {
         let mut instr = InstrEncoder::new();
 
         instr.push_value_of_size(bits64 as u32, 1);
 
         instr.push_value_of_size(0xA2, 8);
         instr.push_value_of_size(l_shift_by_12 as u32, 1);
-        instr.push_value_of_size(subtrahend as u32, 12);
+        instr.push_int(subtrahend);
         instr.push_reg(minuend.into());
         instr.push_reg(dest.into());
 
         self.push(instr);
     }
 
-    pub fn sub64_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u16) {
+    pub fn sub64_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u12) {
         self.sub_imm_impl(true, l_shift_by_12, dest, minuend, subtrahend);
     }
 
-    pub fn sub32_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u16) {
+    pub fn sub32_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, minuend: impl Into<RegOrSp>, subtrahend: u12) {
         self.sub_imm_impl(false, l_shift_by_12, dest, minuend, subtrahend);
     }
 
-    pub fn add64_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, addend1: impl Into<RegOrSp>, addend2: u16) {
+    pub fn add64_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, addend1: impl Into<RegOrSp>, addend2: u12) {
         self.add_imm_impl(true, l_shift_by_12, dest.into(), addend1.into(), addend2);
     }
 
-    pub fn add32_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, addend1: impl Into<RegOrSp>, addend2: u16) {
+    pub fn add32_imm(&mut self, l_shift_by_12: bool, dest: impl Into<RegOrSp>, addend1: impl Into<RegOrSp>, addend2: u12) {
         self.add_imm_impl(false, l_shift_by_12, dest.into(), addend1.into(), addend2);
     }
 
-    fn add_imm_impl(&mut self, bits64: bool, l_shift_by_12: bool, dest: RegOrSp, addend1: RegOrSp, addend2: u16) {
-        assert!(addend2 < (1 << 12), "{}", addend2);
-
+    fn add_imm_impl(&mut self, bits64: bool, l_shift_by_12: bool, dest: RegOrSp, addend1: RegOrSp, addend2: u12) {
         let mut instr = InstrEncoder::new();
 
         instr.push_value_of_size(bits64 as u32, 1);
 
         instr.push_value_of_size(0x22, 8);
         instr.push_value_of_size(l_shift_by_12 as u32, 1);
-        instr.push_value_of_size(addend2 as u32, 12);
+        instr.push_int(addend2);
         instr.push_reg(addend1);
         instr.push_reg(dest);
 
@@ -459,7 +467,7 @@ impl Arm64Encoder {
     // TODO: this should also handle sp as a destination, and zero as a source.
     fn mov_reg_impl(&mut self, bits64: bool, dest: Reg, src: RegOrSp) {
         if matches!(src, RegOrSp::Sp) {
-            self.add_imm_impl(bits64, false, dest.into(), src, 0);
+            self.add_imm_impl(bits64, false, dest.into(), src, u12::new(0u16));
         } else {
             // TODO: this instruction is actually just an alias of ORR. I should implement that instruction
             // and call the implementation here.
@@ -577,7 +585,7 @@ impl CodeBlob for Arm64Encoder {
             fixed_up_code.adrp(fixup.dest, page_offset.try_into().unwrap());
             match indirection {
                 Indirection::Direct => fixed_up_code.ldr64(fixup.dest, fixup.dest, (fixup_addr & page_mask).try_into().unwrap()),
-                Indirection::Indirect => fixed_up_code.add64_imm(false, fixup.dest, fixup.dest, (fixup_addr & page_mask).try_into().unwrap()),
+                Indirection::Indirect => fixed_up_code.add64_imm(false, fixup.dest, fixup.dest, narrow(fixup_addr & page_mask).unwrap()),
             }
             self.data[fixup.offset..][..8].copy_from_slice(fixed_up_code.get_bytes());
         }

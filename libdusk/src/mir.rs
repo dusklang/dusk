@@ -781,7 +781,7 @@ impl Driver {
                 let decl = Decl::Function { get };
                 self.mir.decls.pin().insert(id, decl.clone());
 
-                let func_ty = self.decl_type(&*self.mutable_state.try_read().unwrap(), id, tp).as_function().unwrap().clone();
+                let func_ty = self.decl_type(&self.mutable_state.try_read().unwrap(), id, tp).as_function().unwrap().clone();
                 let name = self.mutable_state.try_read().unwrap().ast.names[id];
                 let mut is_comptime = false;
                 let mut compiler_test_cases = Vec::new();
@@ -860,7 +860,7 @@ impl Driver {
                 decl
             },
             ast::Decl::LegacyIntrinsic { intr, function_like, .. } => {
-                let mut ty = self.decl_type(&*self.mutable_state.try_read().unwrap(), id, tp);
+                let mut ty = self.decl_type(&self.mutable_state.try_read().unwrap(), id, tp);
                 if function_like {
                     ty = ty.return_ty().unwrap().clone();
                 }
@@ -1128,7 +1128,7 @@ impl Driver {
                 write!(f, "legacy_intrinsic `{}`{}", intr.name(), self.display_call_args(func, arguments))?;
             },
             CallKind::Intrinsic { ref arguments, intr, .. } => {
-                write!(f, "intrinsic `{}`{}", &self.mutable_state.try_read().unwrap().ast.intrinsics[intr].kind.name(), self.display_call_args(func, arguments))?;
+                write!(f, "intrinsic `{}`{}", self.mutable_state.try_read().unwrap().ast.intrinsics[intr].kind.name(), self.display_call_args(func, arguments))?;
             },
         }
         Ok(())
@@ -1142,7 +1142,7 @@ impl Driver {
         }
         match instr {
             InstrKind::Alloca(ty) => write!(f, "alloca {:?}", ty)?,
-            InstrKind::Call(call) => write!(f, "{}", self.display_mir_call(&func, call))?,
+            InstrKind::Call(call) => write!(f, "{}", self.display_mir_call(func, call))?,
             &InstrKind::FunctionRef { func: callee, ref generic_arguments } => {
                 let name_sym = self.mir.function_sigs.pin().get(&callee).unwrap().name;
                 write!(f, "function_ref `{}`{}", self.fn_name(Some(name_sym)), self.display_generic_args(generic_arguments))?;
@@ -1410,7 +1410,7 @@ impl Driver {
         let entry = &mut blocks[entry_block];
         for (param_index, param) in range_iter(params.clone()).enumerate() {
             assert!(matches!(df!(param.ast), ast::Decl::Parameter { .. }));
-            let ty = self.decl_type(&*self.mutable_state.try_read().unwrap(), param, tp);
+            let ty = self.decl_type(&self.mutable_state.try_read().unwrap(), param, tp);
             let param_value = Value::new(ty, ValueKind::Parameter { block: entry_block, index: param_index });
             let param_value = values.push(param_value);
             let range = df!(param.range);
@@ -1555,7 +1555,7 @@ impl Driver {
                                 break 'check_uses;
                             }
                         }
-                        if uses.terminators.len() > 0 {
+                        if !uses.terminators.is_empty() {
                             is_used = true;
                             break 'check_uses;
                         }
@@ -1912,7 +1912,7 @@ impl Driver {
                 // possible to put them all together (or they each need to be returned from the function via tuples or
                 // something). So it's not quite as simple to do this as I had initially thought. But still a good idea
                 // probably.
-                if self.instruction_is_nontrivial_const(&cursor.func, instr) && !cursor.func.poisoned_instrs.contains(&instr) {
+                if self.instruction_is_nontrivial_const(cursor.func, instr) && !cursor.func.poisoned_instrs.contains(&instr) {
                     let ty = cursor.func.type_of_instr(instr).clone();
                     let func_ty = FunctionType { param_tys: vec![], has_c_variadic_param: false, return_ty: Box::new(ty.clone()) };
                     let new_func = self.build_function(cursor.func.name, func_ty, FunctionBody::ConstantInstruction { parent_func: cursor.func, instr }, empty_range(), empty_range(), true, tp);
@@ -2447,7 +2447,7 @@ impl SingleValueUses {
     }
 }
 
-const EMPTY_USES: &'static SingleValueUses = &SingleValueUses::new();
+const EMPTY_USES: &SingleValueUses = &SingleValueUses::new();
 
 #[derive(Default)]
 struct ValueUses {

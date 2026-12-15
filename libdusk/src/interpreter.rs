@@ -712,7 +712,7 @@ extern "C" fn interp_ffi_entry_point(func: u32, params: *const *const (), return
         arguments.push(val);
     }
 
-    let mut interp = Interpreter::new(&*driver);
+    let mut interp = Interpreter::new(&driver);
     let Ok(return_value) = interp.call_direct(FunctionRef::Id(func_id), arguments, Vec::new()) else {
         // TODO: catch and handle this in a more reasonable way. This is tricky for a few reasons. For one, DLS and the
         // compiler want different things. DLS would want to gracefully send the error over to the client, while the
@@ -1233,6 +1233,8 @@ impl Driver {
     }
     #[cfg(all(target_os="macos", target_arch="aarch64"))]
     fn generate_thunk(&self, func: &ExternFunction, func_address: i64, arg_tys: &[Type]) -> region::Allocation {
+        use arbitrary_int::u12;
+
         let mut thunk = Arm64Encoder::new();
 
         let mut needed_stack_space = 32u16; // args (8 + 8), fp (8), lr (8)
@@ -1247,9 +1249,9 @@ impl Driver {
         needed_stack_space = nearest_multiple_of_16(needed_stack_space as i32).try_into().unwrap();
 
         // Prologue
-        thunk.sub64_imm(false, Reg::SP, Reg::SP, needed_stack_space);
+        thunk.sub64_imm(false, Reg::SP, Reg::SP, u12::try_new(needed_stack_space).unwrap());
         thunk.stp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, (needed_stack_space - 16).try_into().unwrap());
-        thunk.add64_imm(false, Reg::FP, Reg::SP, needed_stack_space - 16);
+        thunk.add64_imm(false, Reg::FP, Reg::SP, u12::try_new(needed_stack_space - 16).unwrap());
         thunk.str64(Reg::R0, Reg::SP, needed_stack_space - 24);
         thunk.str64(Reg::R1, Reg::SP, needed_stack_space - 32);
 
@@ -1346,7 +1348,7 @@ impl Driver {
 
         // Epilogue
         thunk.ldp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, (needed_stack_space - 16).try_into().unwrap());
-        thunk.add64_imm(false, Reg::SP, Reg::SP, needed_stack_space);
+        thunk.add64_imm(false, Reg::SP, Reg::SP, u12::try_new(needed_stack_space).unwrap());
         thunk.ret(Reg::LR);
 
         thunk.allocate()
@@ -1425,7 +1427,7 @@ impl Interpreter<'_> {
             let func = &self.func_cache[frame.func];
             match pc {
                 ProgramCounter::Instr(next_instr) => match func.instrs[next_instr].kind.clone() {
-                    InstrKind::Const(konst) => Value::from_const(&konst.clone(), &self.driver),
+                    InstrKind::Const(konst) => Value::from_const(&konst.clone(), self.driver),
                     InstrKind::Alloca(ty) => {
                         let storage = vec![0; self.driver.size_of(&ty)];
                         Value::OwnedPointer(storage.into_boxed_slice())
@@ -1583,7 +1585,7 @@ impl Interpreter<'_> {
                         if let InterpMode::CompileTime = INTERP.read().unwrap().mode {
                             panic!("Can't access static at compile time!");
                         }
-                        let static_value = Value::from_const(&self.driver.mir.statics[statik].val.clone(), &self.driver);
+                        let static_value = Value::from_const(&self.driver.mir.statics[statik].val.clone(), self.driver);
                         let mut interp = INTERP.write().unwrap();
                         let statik = interp.statics.entry(statik)
                             .or_insert(static_value)
@@ -1626,7 +1628,7 @@ impl Interpreter<'_> {
                             );
                         }
                         let payload_tys = self.driver.mir.enums.pin().get(&id).unwrap().payload_tys.to_vec();
-                        Value::from_new_internal(Type::Enum(EnumType { identity: id, payload_tys }), &self.driver)
+                        Value::from_new_internal(Type::Enum(EnumType { identity: id, payload_tys }), self.driver)
                     }
                     InstrKind::StructLit { ref fields, id } => {
                         let frame = self.stack.last().unwrap();
@@ -1647,7 +1649,7 @@ impl Interpreter<'_> {
                     },
                     InstrKind::Variant { enuum, index, payload } => {
                         let payload = frame.get_val(payload).clone();
-                        Value::from_variant(&self.driver, enuum, index, payload)
+                        Value::from_variant(self.driver, enuum, index, payload)
                     },
                     InstrKind::PayloadAccess { val, variant_index: _ } => {
                         let enum_ty = func.type_of_val(val).as_enum().unwrap();
@@ -1705,13 +1707,13 @@ impl Interpreter<'_> {
                             Some(val)
                         },
                         TerminatorKind::Jump(ref target) => {
-                            self.jump_to(&target);
+                            self.jump_to(target);
                             None
                         },
                         TerminatorKind::CondBr { condition, ref true_target, ref false_target } => {
                             let condition = frame.get_val(condition).as_bool();
                             let target = if condition { true_target } else { false_target };
-                            self.jump_to(&target);
+                            self.jump_to(target);
                             None
                         },
                         TerminatorKind::SwitchBr { scrutinee, ref cases, ref catch_all_target } => {

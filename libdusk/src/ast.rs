@@ -863,15 +863,15 @@ impl Driver {
 
     pub fn initialize_ast(&self) {
         let mut b = self.new_ast_builder();
-        self.add_expr(&mut b, Expr::Void, SourceRange::default());
-        self.add_expr(&mut b, Expr::Error, SourceRange::default());
-        self.add_const_ty(&mut b, Type::Void);
-        self.add_const_ty(&mut b, Type::Ty);
-        self.add_const_ty(&mut b, Type::Error);
+        self.add_expr(&b, Expr::Void, SourceRange::default());
+        self.add_expr(&b, Expr::Error, SourceRange::default());
+        self.add_const_ty(&b, Type::Void);
+        self.add_const_ty(&b, Type::Ty);
+        self.add_const_ty(&b, Type::Error);
         assert_eq!(self.mutable_state.try_read().unwrap().ast.exprs.len(), 5);
 
         let return_value = self.ast.known_idents.return_value;
-        self.add_decl(&mut b, Decl::ReturnValue, return_value, None, SourceRange::default());
+        self.add_decl(&b, Decl::ReturnValue, return_value, None, SourceRange::default());
 
         self.register_internal_fields(&mut b);
         self.add_prelude(&mut b);
@@ -1655,7 +1655,7 @@ pub trait AstHolder {
 impl AstHolder for Ast {
     fn get_ast(&self) -> &Ast { self }
     fn get_ctx(&self, id: AstContextId) -> &AstContext {
-        &self.ctxs[id].get().unwrap()
+        self.ctxs[id].get().unwrap()
     }
 }
 

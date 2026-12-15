@@ -21,6 +21,8 @@ pub struct ExeCodeLayout {
 impl ExeCodeLayout {
     pub fn len(&self) -> usize { self.len }
 
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
     pub fn func_offset(&self, index: ExeFuncId) -> usize {
         self.func_offsets[index]
     }

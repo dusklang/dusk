@@ -1,3 +1,4 @@
+use arbitrary_int::u12;
 
 use crate::backend::Backend;
 use crate::backend::arm64::*;
@@ -16,6 +17,7 @@ use crate::lir::func::FrameSlotId;
 use crate::mir::FuncId;
 use crate::linker::exe::*;
 use crate::target::{Arch, OperatingSystem};
+use crate::util::narrow;
 
 pub struct Arm64Backend;
 
@@ -74,9 +76,10 @@ impl<'exe> PlatformAbi for MacOSAbi<'exe> {
     type Instr = Arm64Instr;
 
     fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
-        code.sub64_imm(false, Reg::SP, Reg::SP, (self.frame_size + 16).try_into().unwrap());
+        let imm = narrow(self.frame_size + 16).unwrap();
+        code.sub64_imm(false, Reg::SP, Reg::SP, imm);
         code.stp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, self.frame_size.try_into().unwrap());
-        code.add64_imm(false, Reg::FP, Reg::SP, self.frame_size.try_into().unwrap());
+        code.add64_imm(false, Reg::FP, Reg::SP, narrow(self.frame_size).unwrap());
     }
 
     fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
@@ -86,7 +89,8 @@ impl<'exe> PlatformAbi for MacOSAbi<'exe> {
         }
 
         code.ldp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, self.frame_size.try_into().unwrap());
-        code.add64_imm(false, Reg::SP, Reg::SP, (self.frame_size + 16).try_into().unwrap());
+        let imm = u12::try_new((self.frame_size + 16).try_into().unwrap()).unwrap();
+        code.add64_imm(false, Reg::SP, Reg::SP, imm);
         code.ret(Reg::LR);
     }
 

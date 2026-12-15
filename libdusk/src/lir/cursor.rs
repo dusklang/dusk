@@ -11,10 +11,7 @@ pub struct FuncCursor<'func, InstrKind: LirInstr> {
 
 impl<'func, InstrKind: LirInstr> Clone for FuncCursor<'func, InstrKind> {
     fn clone(&self) -> Self {
-        Self {
-            func: self.func,
-            position: self.position,
-        }
+        *self
     }
 }
 
@@ -131,16 +128,8 @@ pub trait Cursor<'func> {
 
     fn peek_next_instr(&self) -> Option<InstrId> {
         match self.position() {
-            CursorPosition::At(instr) => if let Some(next_instr) = self.instr_nodes()[instr].next() {
-                Some(next_instr)
-            } else {
-                None
-            },
-            CursorPosition::Before(block) => if let Some(first_instr) = self.blocks()[block].instrs.first() {
-                Some(first_instr)
-            } else {
-                None
-            },
+            CursorPosition::At(instr) => self.instr_nodes()[instr].next(),
+            CursorPosition::Before(block) => self.blocks()[block].instrs.first(),
             _ => None,
         }
     }

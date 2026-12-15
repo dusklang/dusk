@@ -82,7 +82,7 @@ impl DvmServerCoordinator {
         thread::spawn(move || {
             while let Ok(call) = call_rx.recv() {
                 let driver = DRIVER.read().unwrap().clone();
-                let mut interp = Interpreter::new(&*driver);
+                let mut interp = Interpreter::new(&driver);
                 let res = match call {
                     Call::Direct(call) => {
                         interp.clear();

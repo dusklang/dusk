@@ -1,6 +1,7 @@
 use std::{assert_matches, mem};
 use std::collections::{HashMap, HashSet};
 
+use arbitrary_int::u12;
 use dusk_proc_macros::display_adapter;
 
 use crate::driver::Driver;
@@ -159,14 +160,14 @@ pub enum Arm64Instr {
         width: IntWidth,
         dest: DefOperand,
         src: UseOperand,
-        immediate: u16,
+        immediate: u12,
         l_shift_immediate_by_12: bool,
     },
     AddImmediate {
         width: IntWidth,
         dest: DefOperand,
         src: UseOperand,
-        immediate: u16,
+        immediate: u12,
         l_shift_immediate_by_12: bool,
     },
 
@@ -1116,7 +1117,7 @@ impl Driver {
                 write!(f, "@str{} {}, [sp, {}]", size.bit_width(), self.display_arm64_lir_register(func, src.reg(), size.int_width()), self.display_arm64_lir_stack_location(location))?;
             },
 
-            Arm64Instr::MovK { src, ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr_with_src(func, src, &dest, width, immediate.into(), shift, 'k'))?,
+            Arm64Instr::MovK { src, ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr_with_src(func, src, dest, width, immediate.into(), shift, 'k'))?,
             Arm64Instr::MovZ { ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr(func, dest, width, immediate.into(), shift, 'z'))?,
             Arm64Instr::MovN { ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr(func, dest, width, immediate.into(), shift, 'n'))?,
 
