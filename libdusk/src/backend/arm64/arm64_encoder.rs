@@ -190,13 +190,23 @@ impl Drop for InstrEncoder {
 }
 
 #[repr(u32)]
-pub enum PairAddressMode {
+pub enum PairAddressingMode {
     /// `<STP|LDP> <Rt1>, <Rt2>, [<Rn|SP>], #<imm>`
     PostIndex = 1,
     /// `<STP|LDP> <Rt1>, <Rt2>, [<Rn|SP>{, #<imm>}]`
     SignedOffset,
     /// `<STP|LDP> <Rt1>, <Rt2>, [<Rn|SP>, #<imm>]!`
     PreIndex,
+}
+
+impl From<crate::lir::arm64::PairAddressingMode> for PairAddressingMode {
+    fn from(value: crate::lir::arm64::PairAddressingMode) -> Self {
+        match value {
+            crate::lir::arm64::PairAddressingMode::PostIndex => PairAddressingMode::PostIndex,
+            crate::lir::arm64::PairAddressingMode::SignedOffset => PairAddressingMode::SignedOffset,
+            crate::lir::arm64::PairAddressingMode::PreIndex => PairAddressingMode::PreIndex,
+        }
+    }
 }
 
 #[allow(unused)]
@@ -283,9 +293,10 @@ impl Arm64Encoder {
         self.adr_impl(false, dest, imm)
     }
 
-    fn access_pair_impl64(&mut self, bits64: bool, mode: PairAddressMode, is_load: bool, val1: Reg, val2: Reg, addr: impl Into<RegOrSp>, imm: i16) {
-        assert!((-512..=504).contains(&imm) && imm % 8 == 0);
-        let imm7 = imm / 8;
+    fn access_pair_impl(&mut self, bits64: bool, mode: PairAddressingMode, is_load: bool, val1: Reg, val2: Reg, addr: impl Into<RegOrSp>, imm: i16) {
+        let fac = 4 << (bits64 as i16);
+        assert!((-64 * fac..=63 * fac).contains(&imm) && imm % fac == 0);
+        let imm7 = imm / fac;
 
         let mut instr = InstrEncoder::new();
 
@@ -302,12 +313,20 @@ impl Arm64Encoder {
         self.push(instr);
     }
 
-    pub fn stp64(&mut self, mode: PairAddressMode, src1: Reg, src2: Reg, dest_addr: impl Into<RegOrSp>, imm: i16) {
-        self.access_pair_impl64(true, mode, false, src1, src2, dest_addr, imm);
+    pub fn stp64(&mut self, mode: PairAddressingMode, src1: Reg, src2: Reg, dest_addr: impl Into<RegOrSp>, imm: i16) {
+        self.access_pair_impl(true, mode, false, src1, src2, dest_addr, imm);
     }
 
-    pub fn ldp64(&mut self, mode: PairAddressMode, dest1: Reg, dest2: Reg, src_addr: impl Into<RegOrSp>, imm: i16) {
-        self.access_pair_impl64(true, mode, true, dest1, dest2, src_addr, imm);
+    pub fn stp32(&mut self, mode: PairAddressingMode, src1: Reg, src2: Reg, dest_addr: impl Into<RegOrSp>, imm: i16) {
+        self.access_pair_impl(false, mode, false, src1, src2, dest_addr, imm);
+    }
+
+    pub fn ldp64(&mut self, mode: PairAddressingMode, dest1: Reg, dest2: Reg, src_addr: impl Into<RegOrSp>, imm: i16) {
+        self.access_pair_impl(true, mode, true, dest1, dest2, src_addr, imm);
+    }
+
+    pub fn ldp32(&mut self, mode: PairAddressingMode, dest1: Reg, dest2: Reg, src_addr: impl Into<RegOrSp>, imm: i16) {
+        self.access_pair_impl(false, mode, true, dest1, dest2, src_addr, imm);
     }
 
     // used for str & ldr with unsigned offsets

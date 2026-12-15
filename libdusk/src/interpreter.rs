@@ -1248,7 +1248,7 @@ impl Driver {
 
         // Prologue
         thunk.sub64_imm(false, Reg::SP, Reg::SP, needed_stack_space);
-        thunk.stp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, (needed_stack_space - 16).try_into().unwrap());
+        thunk.stp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, (needed_stack_space - 16).try_into().unwrap());
         thunk.add64_imm(false, Reg::FP, Reg::SP, needed_stack_space - 16);
         thunk.str64(Reg::R0, Reg::SP, needed_stack_space - 24);
         thunk.str64(Reg::R1, Reg::SP, needed_stack_space - 32);
@@ -1345,7 +1345,7 @@ impl Driver {
         }
 
         // Epilogue
-        thunk.ldp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, (needed_stack_space - 16).try_into().unwrap());
+        thunk.ldp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, (needed_stack_space - 16).try_into().unwrap());
         thunk.add64_imm(false, Reg::SP, Reg::SP, needed_stack_space);
         thunk.ret(Reg::LR);
 

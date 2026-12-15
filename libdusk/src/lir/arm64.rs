@@ -93,6 +93,13 @@ pub enum StackLocation {
     },
 }
 
+#[derive(Clone, Copy)]
+pub enum PairAddressingMode {
+    PostIndex,     // [Rn], #imm
+    PreIndex,      // [Rn, #imm]!
+    SignedOffset,  // [Rn, #imm]
+}
+
 pub enum Arm64Instr {
     PseudoParams(Vec<ParamOperand>),
     PseudoRet(Vec<RetOperand>),
@@ -162,6 +169,23 @@ pub enum Arm64Instr {
         immediate: u16,
         l_shift_immediate_by_12: bool,
     },
+
+    Stp {
+        width: IntWidth,
+        src1: UseOperand,
+        src2: UseOperand,
+        location: UseOperand,
+        immediate: i16,
+        addressing_mode: PairAddressingMode,
+    },
+    Ldp {
+        width: IntWidth,
+        dest1: DefOperand,
+        dest2: DefOperand,
+        location: UseOperand,
+        immediate: i16,
+        addressing_mode: PairAddressingMode,
+    },
 }
 
 impl LirInstr for Arm64Instr {
@@ -196,6 +220,16 @@ impl LirInstr for Arm64Instr {
             Arm64Instr::Mov { src, dest, .. } | Arm64Instr::SubImmediate { src, dest, .. } | Arm64Instr::AddImmediate { src, dest, .. } => {
                 registrar.add_use(src);
                 registrar.add_def(dest);
+            },
+            Arm64Instr::Stp { src1, src2, location, .. } => {
+                registrar.add_use(src1);
+                registrar.add_use(src2);
+                registrar.add_use(location);
+            },
+            Arm64Instr::Ldp { dest1, dest2, location, .. } => {
+                registrar.add_def(dest1);
+                registrar.add_def(dest2);
+                registrar.add_use(location);
             },
         }
     }
@@ -1099,6 +1133,22 @@ impl Driver {
                 write!(f, "add {}, {}, #{}", self.display_arm64_lir_register(func, dest.reg(), width), self.display_arm64_lir_register(func, src.reg(), width), immediate)?;
                 if l_shift_immediate_by_12 {
                     write!(f, ", LSL #12")?;
+                }
+            },
+            Arm64Instr::Stp { width, src1, src2, location, immediate, addressing_mode } => {
+                write!(f, "stp {}, {}, ", self.display_arm64_lir_register(func, src1.reg(), width), self.display_arm64_lir_register(func, src2.reg(), width))?;
+                match addressing_mode {
+                    PairAddressingMode::PostIndex => write!(f, "[{}], #{}", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
+                    PairAddressingMode::PreIndex => write!(f, "[{}, #{}]!", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
+                    PairAddressingMode::SignedOffset => write!(f, "[{}, #{}]", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
+                }
+            },
+            Arm64Instr::Ldp { width, ref dest1, ref dest2, location, immediate, addressing_mode } => {
+                write!(f, "ldp {}, {}, ", self.display_arm64_lir_register(func, dest1.reg(), width), self.display_arm64_lir_register(func, dest2.reg(), width))?;
+                match addressing_mode {
+                    PairAddressingMode::PostIndex => write!(f, "[{}], #{}", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
+                    PairAddressingMode::PreIndex => write!(f, "[{}, #{}]!", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
+                    PairAddressingMode::SignedOffset => write!(f, "[{}, #{}]", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), immediate)?,
                 }
             },
         };

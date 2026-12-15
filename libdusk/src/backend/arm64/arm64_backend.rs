@@ -75,7 +75,7 @@ impl<'exe> PlatformAbi for MacOSAbi<'exe> {
 
     fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
         code.sub64_imm(false, Reg::SP, Reg::SP, (self.frame_size + 16).try_into().unwrap());
-        code.stp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, self.frame_size.try_into().unwrap());
+        code.stp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, self.frame_size.try_into().unwrap());
         code.add64_imm(false, Reg::FP, Reg::SP, self.frame_size.try_into().unwrap());
     }
 
@@ -85,7 +85,7 @@ impl<'exe> PlatformAbi for MacOSAbi<'exe> {
             code.movz32(Reg::R0, 0, 0);
         }
 
-        code.ldp64(PairAddressMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, self.frame_size.try_into().unwrap());
+        code.ldp64(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, self.frame_size.try_into().unwrap());
         code.add64_imm(false, Reg::SP, Reg::SP, (self.frame_size + 16).try_into().unwrap());
         code.ret(Reg::LR);
     }
@@ -149,7 +149,7 @@ impl<'exe> PlatformAbi for WindowsAbi<'exe> {
     type Instr = Arm64Instr;
 
     fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
-        code.stp64(PairAddressMode::PreIndex, Reg::FP, Reg::LR, Reg::SP, -self.frame_size);
+        code.stp64(PairAddressingMode::PreIndex, Reg::FP, Reg::LR, Reg::SP, -self.frame_size);
         code.mov64(Reg::FP, Reg::SP);
     }
     fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
@@ -162,7 +162,7 @@ impl<'exe> PlatformAbi for WindowsAbi<'exe> {
             code.blr(Reg::R16);
         }
 
-        code.ldp64(PairAddressMode::PostIndex, Reg::FP, Reg::LR, Reg::SP, self.frame_size);
+        code.ldp64(PairAddressingMode::PostIndex, Reg::FP, Reg::LR, Reg::SP, self.frame_size);
         code.ret(Reg::LR);
     }
 
@@ -211,7 +211,7 @@ impl<'exe> PlatformAbi for LinuxAbi<'exe> {
     type Instr = Arm64Instr;
 
     fn generate_prologue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, _params: &[ParamOperand], code: &mut Arm64Encoder) {
-        code.stp64(PairAddressMode::PreIndex, Reg::R29, Reg::R30, Reg::SP, -16);
+        code.stp64(PairAddressingMode::PreIndex, Reg::R29, Reg::R30, Reg::SP, -16);
         code.mov64(Reg::R29, Reg::SP);
     }
     fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
@@ -228,7 +228,7 @@ impl<'exe> PlatformAbi for LinuxAbi<'exe> {
             code.nop();
         }
 
-        code.ldp64(PairAddressMode::PostIndex, Reg::R29, Reg::R30, Reg::SP, 16);
+        code.ldp64(PairAddressingMode::PostIndex, Reg::R29, Reg::R30, Reg::SP, 16);
         code.ret(Reg::LR);
     }
 
@@ -336,6 +336,24 @@ impl Backend for Arm64Backend {
                     match width {
                         lir::arm64::IntWidth::W32 => code.add32_imm(l_shift_immediate_by_12, dest, src, immediate),
                         lir::arm64::IntWidth::W64 => code.add64_imm(l_shift_immediate_by_12, dest, src, immediate),
+                    }
+                },
+                Arm64Instr::Stp { width, src1, src2, location, immediate, addressing_mode } => {
+                    let src1 = src1.reg().as_physical().unwrap().try_into().unwrap();
+                    let src2 = src2.reg().as_physical().unwrap().try_into().unwrap();
+                    let location: RegOrSp = location.reg().as_physical().unwrap().try_into().unwrap();
+                    match width {
+                        lir::arm64::IntWidth::W32 => code.stp32(addressing_mode.into(), src1, src2, location, immediate),
+                        lir::arm64::IntWidth::W64 => code.stp64(addressing_mode.into(), src1, src2, location, immediate),
+                    }
+                },
+                Arm64Instr::Ldp { width, ref dest1, ref dest2, location, immediate, addressing_mode } => {
+                    let dest1 = dest1.reg().as_physical().unwrap().try_into().unwrap();
+                    let dest2 = dest2.reg().as_physical().unwrap().try_into().unwrap();
+                    let location: RegOrSp = location.reg().as_physical().unwrap().try_into().unwrap();
+                    match width {
+                        lir::arm64::IntWidth::W32 => code.ldp32(addressing_mode.into(), dest1, dest2, location, immediate),
+                        lir::arm64::IntWidth::W64 => code.ldp64(addressing_mode.into(), dest1, dest2, location, immediate),
                     }
                 },
                 Arm64Instr::PseudoMovImmediate32 { .. } | Arm64Instr::PseudoMovImmediate64 { .. } => unreachable!("internal compiler error: this pseudo-instruction should have been replaced"),
