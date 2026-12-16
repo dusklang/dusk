@@ -8,7 +8,7 @@ use dusk_proc_macros::display_adapter;
 use crate::driver::Driver;
 use crate::index_counter::IndexCounter;
 use crate::index_vec::IndexVec;
-use crate::linker::exe::{Exe, ExeFuncId};
+use crate::linker::exe::{Exe, ExeFuncId, FixupTargetId};
 use crate::lir::cursor::{Cursor, CursorMut};
 use crate::lir::func::{BlockId, DefOperand, Function, InstrId, LirInstr, OperandConstraint, OperandId, OperandKind, OperandPos, OperandRegistrar, PhysicalRegister, Register, RegisterClass, FrameSlotId, UseOperand, VirtualRegister};
 use crate::target::OperatingSystem;
@@ -145,6 +145,17 @@ pub enum Arm64Instr {
         location: StackLocation,
     },
 
+    PseudoFormFixupAddress {
+        dest: DefOperand,
+        target: FixupTargetId,
+    },
+
+    Nop,
+
+    Blr { location: UseOperand },
+
+    Ret { ret_location: UseOperand },
+
     MovK {
         width: IntWidth,
         src: UseOperand,
@@ -248,6 +259,13 @@ impl LirInstr for Arm64Instr {
             Arm64Instr::PseudoStoreStack { src, .. } => {
                 registrar.add_use(src);
             },
+            Arm64Instr::PseudoFormFixupAddress { dest, .. } => {
+                registrar.add_def(dest);
+            },
+
+            Arm64Instr::Blr { location } => {
+                registrar.add_use(location);
+            },
             Arm64Instr::MovK { src, dest, .. } => {
                 let read = registrar.add_use(src);
                 registrar.add_def_with_reuse(dest, read);
@@ -274,6 +292,8 @@ impl LirInstr for Arm64Instr {
                 registrar.add_def(dest2);
                 registrar.add_use(location);
             },
+            Arm64Instr::Ret { ret_location } => { registrar.add_use(ret_location); },
+            Arm64Instr::Nop => {},
         }
     }
 }
@@ -624,6 +644,57 @@ impl PlatformAbi {
         cursor.remove_instr();
     }
 
+    fn generate_epilogue(self, cursor: &mut CursorMut<Arm64Instr>, layout: &StackLayout, is_main: bool, exe: &mut dyn Exe) {
+        // If this is the main function, we should return 0 despite the high-level return type being `void`.
+        if is_main {
+            match self {
+                PlatformAbi::MacOS => {
+                    // return code
+                    cursor.insert_instr_before_cur(Arm64Instr::MovZ { width: IntWidth::W32, dest: DefOperand::from_physical(Arm64Reg::R0), immediate: 0, shift: 0 });
+                },
+                PlatformAbi::Linux => {
+                    // return code
+                    cursor.insert_instr_before_cur(Arm64Instr::MovZ { width: IntWidth::W64, dest: DefOperand::from_physical(Arm64Reg::R0), immediate: 0, shift: 0 });
+                    // syscall number
+                    cursor.insert_instr_before_cur(Arm64Instr::MovZ { width: IntWidth::W64, dest: DefOperand::from_physical(Arm64Reg::R8), immediate: 94, shift: 0 });
+                    cursor.insert_instr_before_cur(Arm64Instr::PseudoSysCall { immediate: 0, arg_operands: Vec::new(), ret_value_operands: Vec::new() });
+                    cursor.insert_instr_before_cur(Arm64Instr::Nop);
+                },
+                PlatformAbi::Windows => {
+                    // return code
+                    cursor.insert_instr_before_cur(Arm64Instr::MovZ { width: IntWidth::W32, dest: DefOperand::from_physical(Arm64Reg::R0), immediate: 0, shift: 0 });
+                    let kernel32 = exe.import_dynamic_library("KERNEL32.dll");
+                    let exit_process = exe.import_symbol(kernel32, "ExitProcess".to_string());
+                    let exit_process_use = exe.use_imported_symbol(exit_process);
+                    cursor.insert_instr_before_cur(Arm64Instr::PseudoFormFixupAddress { dest: DefOperand::from_physical(Arm64Reg::R16), target: exit_process_use });
+                    cursor.insert_instr_before_cur(Arm64Instr::Blr { location: UseOperand::new(Arm64Reg::R16) });
+                },
+            }
+        }
+
+        cursor.insert_instr_before_cur(
+            Arm64Instr::Ldp {
+                dest1: DefOperand::from_physical(Arm64Reg::FP),
+                dest2: DefOperand::from_physical(Arm64Reg::LR),
+                location: UseOperand::new(Arm64Reg::SP),
+                offset: PairAccessOffsetImmediate::try_new(IntWidth::W64, layout.frame_size.try_into().unwrap()).unwrap(),
+                addressing_mode: PairAddressingMode::SignedOffset,
+            }
+        );
+        let immediate = u12::try_new((layout.frame_size + 16).try_into().unwrap()).unwrap();
+        cursor.insert_instr_before_cur(
+            Arm64Instr::AddImmediate {
+                width: IntWidth::W64,
+                dest: DefOperand::from_physical(Arm64Reg::SP),
+                src: UseOperand::new(Arm64Reg::SP),
+                immediate,
+                l_shift_immediate_by_12: false,
+            }
+        );
+        cursor.insert_instr_before_cur(Arm64Instr::Ret { ret_location: UseOperand::new(Arm64Reg::LR) });
+        cursor.remove_instr();
+    }
+
     fn generate_stack_load(self, cursor: &mut CursorMut<Arm64Instr>, layout: &StackLayout, size: DataSize, is_signed: bool, dest: DefOperand, location: StackLocation) {
         let sp_offset = match location {
             StackLocation::FrameSlot { slot, offset } => layout.frame_size - layout.slot_offsets[slot] + usize::from(offset),
@@ -799,7 +870,7 @@ impl Driver {
         self.load_scalar_value(b, block_id, value).into_iter().collect()
     }
 
-    fn build_arm64_lir(&self, b: &mut Builder<'_>, exe: &mut dyn Exe) {
+    fn build_arm64_lir(&self, b: &mut Builder<'_>, is_main: bool, exe: &mut dyn Exe) {
         // Populate block_map
         let mut cursor = b.mir_func.make_cursor();
         while let Some(mir_block_id) = cursor.next_block() {
@@ -1110,6 +1181,9 @@ impl Driver {
                     Arm64Instr::PseudoParams(_) => {
                         b.abi.generate_prologue(&mut cursor, &stack_layout);
                     },
+                    Arm64Instr::PseudoRet(_) => {
+                        b.abi.generate_epilogue(&mut cursor, &stack_layout, is_main, exe);
+                    },
                     Arm64Instr::PseudoLoadStack { size, is_signed, ref dest, location } => {
                         let dest = dest.clone();
                         b.abi.generate_stack_load(&mut cursor, &stack_layout, size, is_signed, dest, location);
@@ -1127,9 +1201,9 @@ impl Driver {
         }
     }
 
-    pub fn build_lir(&self, mir_func: &mir::Function, exe: &mut dyn Exe) -> Function<Arm64Instr> {
+    pub fn build_lir(&self, mir_func: &mir::Function, is_main: bool, exe: &mut dyn Exe) -> Function<Arm64Instr> {
         let mut b = Builder::new(mir_func, self.os);
-        self.build_arm64_lir(&mut b, exe);
+        self.build_arm64_lir(&mut b, is_main, exe);
         b.func
     }
 
@@ -1333,7 +1407,7 @@ impl Driver {
                 }
             },
             Arm64Instr::PseudoDuskCall { callee, ref arg_operands, ref ret_value_operands } => {
-                write!(f, "@call {:?}({})", callee, self.display_arm64_lir_call_arg_and_ret_value_operands(func, arg_operands, ret_value_operands))?;
+                write!(f, "@call %dusk_func{}({})", callee.index(), self.display_arm64_lir_call_arg_and_ret_value_operands(func, arg_operands, ret_value_operands))?;
             },
             Arm64Instr::PseudoSysCall { immediate, ref arg_operands, ref ret_value_operands } => {
                 write!(f, "@svc #{} ({})", immediate, self.display_arm64_lir_call_arg_and_ret_value_operands(func, arg_operands, ret_value_operands))?;
@@ -1351,6 +1425,13 @@ impl Driver {
             Arm64Instr::PseudoStoreStack { size, src, location } => {
                 write!(f, "@str{} {}, [sp, {}]", size.bit_width(), self.display_arm64_lir_register(func, src.reg(), size.int_width()), self.display_arm64_lir_stack_location(location))?;
             },
+            Arm64Instr::PseudoFormFixupAddress { ref dest, target } => {
+                // TODO: display useful information about fixup targets (i.e. name of an external symbol, contents of a C string, etc.), instead of just the target ID.
+                write!(f, "@form_fixup_address {}, %fixup_target{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W64), target.index())?;
+            },
+
+            Arm64Instr::Blr { location } => write!(f, "blr {}", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64))?,
+            Arm64Instr::Ret { ret_location } => write!(f, "ret {}", self.display_arm64_lir_register(func, ret_location.reg(), IntWidth::W64))?,
 
             Arm64Instr::MovK { src, ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr_with_src(func, src, dest, width, immediate.into(), shift, 'k'))?,
             Arm64Instr::MovZ { ref dest, immediate, shift, width } => write!(f, "{}", self.display_arm64_lir_mov_instr(func, dest, width, immediate.into(), shift, 'z'))?,
@@ -1412,6 +1493,7 @@ impl Driver {
                     PairAddressingMode::SignedOffset => write!(f, "[{}, #{}]", self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?,
                 }
             },
+            Arm64Instr::Nop => write!(f, "nop")?,
         };
         Ok(())
     }

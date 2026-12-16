@@ -25,169 +25,6 @@ impl Arm64Backend {
     }
 }
 
-trait PlatformAbi {
-    type Instr: LirInstr;
-
-    fn generate_epilogue(&mut self, d: &Driver, func: &crate::lir::Function<Self::Instr>, args: &[RetOperand], code: &mut Arm64Encoder);
-
-    fn generate_call(&mut self, func: ExeFuncId, code: &mut Arm64Encoder);
-}
-
-struct MacOSAbi<'exe> {
-    exe: &'exe mut dyn ObjCExe,
-    is_main: bool,
-    frame_size: usize,
-    // The offset of each stack slot from sp, after subtracting frame_size from it in the prologue.
-    stack_layout: IndexVec<FrameSlotId, usize>
-}
-
-impl<'exe> MacOSAbi<'exe> {
-    fn new(_d: &Driver, func: &crate::lir::Function<<MacOSAbi<'exe> as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
-        let exe = exe.as_objc_exe().expect("Objective-C features unimplemented for current executable format, but are required on macOS");
-
-        // Layout each stack slot in terms of how far away it is from the top of our frame. i.e.
-        // if the first slot's size and alignment is 4 bytes, it will go in fp - 4 (or equivalently,
-        // sp + frame_size - 4)
-        let mut stack_layout = IndexVec::<FrameSlotId, usize>::new();
-        let mut frame_size = 0usize;
-
-        for (slot_id, slot) in func.frame_slots.iter_enumerated() {
-            frame_size = frame_size.next_multiple_of(slot.align) + slot.size;
-            stack_layout.push_at(slot_id, frame_size);
-        }
-        frame_size = frame_size.next_multiple_of(16);
-
-        Self {
-            exe,
-            frame_size,
-            is_main,
-            stack_layout,
-        }
-    }
-}
-
-impl<'exe> PlatformAbi for MacOSAbi<'exe> {
-    type Instr = Arm64Instr;
-
-    fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
-        // If this is the main function, we should return 0 despite the high-level return type being `void`.
-        if self.is_main && operands.is_empty() {
-            code.movz32(Reg::R0, 0, 0);
-        }
-
-        code.ldp(PairAddressingMode::SignedOffset, Reg::FP, Reg::LR, Reg::SP, PairAccessOffsetImmediate::try_new(IntWidth::W64, self.frame_size.try_into().unwrap()).unwrap());
-        let imm = u12::try_new((self.frame_size + 16).try_into().unwrap()).unwrap();
-        code.add64_imm(false, Reg::SP, Reg::SP, imm);
-        code.ret(Reg::LR);
-    }
-
-    fn generate_call(&mut self, func: ExeFuncId, code: &mut Arm64Encoder) {
-        let fixup = self.exe.use_dusk_func(func);
-        // TODO: use bl with an immediate PC offset when possible
-        code.load_fixed_up_address(Reg::R9, fixup);
-        code.blr(Reg::R9);
-    }
-}
-
-struct WindowsAbi<'exe> {
-    frame_size: i16,
-    kernel32: DynLibId,
-    get_std_handle: ImportedSymbolId,
-    write_console: ImportedSymbolId,
-    exit_process: ImportedSymbolId,
-    lstrlen: ImportedSymbolId,
-    is_main: bool,
-    exe: &'exe mut dyn Exe,
-}
-
-impl<'exe> WindowsAbi<'exe> {
-    fn new(_d: &Driver, _func: &crate::lir::Function<<WindowsAbi as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
-        let kernel32 = exe.import_dynamic_library("KERNEL32.dll");
-        let get_std_handle = exe.import_symbol(kernel32, "GetStdHandle".to_string());
-        let write_console = exe.import_symbol(kernel32, "WriteConsoleA".to_string());
-        let exit_process = exe.import_symbol(kernel32, "ExitProcess".to_string());
-        let lstrlen = exe.import_symbol(kernel32, "lstrlenA".to_string());
-        Self {
-            kernel32,
-            get_std_handle,
-            write_console,
-            exit_process,
-            lstrlen,
-            is_main,
-            frame_size: 16,
-            exe,
-        }
-    }
-}
-
-impl<'exe> PlatformAbi for WindowsAbi<'exe> {
-    type Instr = Arm64Instr;
-
-    fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
-        // If this is the main function, we should return 0 despite the high-level return type being `void`.
-        if self.is_main {
-            if operands.is_empty() {
-                code.movz32(Reg::R0, 0, 0);
-            }
-            code.load_fixed_up_address(Reg::R16, self.exe.use_imported_symbol(self.exit_process));
-            code.blr(Reg::R16);
-        }
-
-        code.ldp(PairAddressingMode::PostIndex, Reg::FP, Reg::LR, Reg::SP, PairAccessOffsetImmediate::try_new(IntWidth::W64, self.frame_size).unwrap());
-        code.ret(Reg::LR);
-    }
-
-    fn generate_call(&mut self, func: ExeFuncId, code: &mut Arm64Encoder) {
-        let fixup = self.exe.use_dusk_func(func);
-        // TODO: use bl with an immediate PC offset when possible
-        code.load_fixed_up_address(Reg::R9, fixup);
-        code.blr(Reg::R9);
-    }
-}
-
-struct LinuxAbi<'exe> {
-    is_main: bool,
-    exe: &'exe mut dyn Exe,
-}
-
-impl<'exe> PlatformAbi for LinuxAbi<'exe> {
-    type Instr = Arm64Instr;
-
-    fn generate_epilogue(&mut self, _d: &Driver, _func: &crate::lir::Function<Self::Instr>, operands: &[RetOperand], code: &mut Arm64Encoder) {
-        // If this is the main function, we should call exit_group().
-        if self.is_main {
-            if operands.is_empty() {
-                // exit code
-                code.movz64(Reg::R0, 0, 0);
-            }
-            // syscall number
-            code.movz64(Reg::R8, 94, 0);
-            // syscall
-            code.svc(0);
-            code.nop();
-        }
-
-        code.ldp(PairAddressingMode::PostIndex, Reg::R29, Reg::R30, Reg::SP, PairAccessOffsetImmediate::try_new(IntWidth::W64, 16).unwrap());
-        code.ret(Reg::LR);
-    }
-
-    fn generate_call(&mut self, func: ExeFuncId, code: &mut Arm64Encoder) {
-        let fixup = self.exe.use_dusk_func(func);
-        // TODO: use bl with an immediate PC offset when possible
-        code.load_fixed_up_address(Reg::R9, fixup);
-        code.blr(Reg::R9);
-    }
-}
-
-impl<'exe> LinuxAbi<'exe> {
-    fn new(_d: &Driver, _func: &crate::lir::Function<<LinuxAbi<'exe> as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
-        Self {
-            is_main,
-            exe,
-        }
-    }
-}
-
 impl Backend for Arm64Backend {
     type Instr = Arm64Instr;
 
@@ -195,8 +32,8 @@ impl Backend for Arm64Backend {
         Arch::Arm64
     }
 
-    fn lower_func(&self, d: &Driver, func_index: FuncId, _is_main: bool, exe: &mut dyn Exe) -> Function<Arm64Instr> {
-        d.build_lir(d.mir.functions[func_index].get().unwrap(), exe)
+    fn lower_func(&self, d: &Driver, func_index: FuncId, is_main: bool, exe: &mut dyn Exe) -> Function<Arm64Instr> {
+        d.build_lir(d.mir.functions[func_index].get().unwrap(), is_main, exe)
     }
 
     fn generate_func(&self, d: &Driver, func_index: ExeFuncId, func: &crate::lir::Function<Self::Instr>, is_main: bool, exe: &mut dyn Exe) {
@@ -204,24 +41,31 @@ impl Backend for Arm64Backend {
 
         assert_eq!(func.make_cursor().blocks_iter().count(), 1);
 
-        let mut abi: Box<dyn PlatformAbi<Instr = Arm64Instr>> = match d.os {
-            OperatingSystem::MacOS => Box::new(MacOSAbi::new(d, func, is_main, exe)),
-            OperatingSystem::Windows => Box::new(WindowsAbi::new(d, func, is_main, exe)),
-            OperatingSystem::Linux => Box::new(LinuxAbi::new(d, func, is_main, exe)),
-            OperatingSystem::Android => todo!(),
-        };
-
         let mut cursor = func.make_cursor();
         cursor.goto_top(func.entry_block().unwrap());
         while let Some(instr) = cursor.next_instr() {
             match func.instrs[instr] {
-                Arm64Instr::PseudoRet(ref operands) => abi.generate_epilogue(d, func, operands, &mut code),
                 Arm64Instr::PseudoDuskCall { callee, .. } => {
-                    abi.generate_call(callee, &mut code);
+                    let fixup = exe.use_dusk_func(callee);
+                    // TODO: use bl with an immediate PC offset when possible
+                    code.load_fixed_up_address(Reg::R9, fixup);
+                    code.blr(Reg::R9);
                 },
                 Arm64Instr::PseudoSysCall { immediate, .. } => {
                     code.svc(immediate);
                 },
+                Arm64Instr::PseudoFormFixupAddress { ref dest, target } => {
+                    let dest: Reg = dest.try_into().unwrap();
+                    code.load_fixed_up_address(dest, target);
+                },
+                Arm64Instr::Blr { location } => {
+                    let location: Reg = location.try_into().unwrap();
+                    code.blr(location);
+                },
+                Arm64Instr::Ret { ret_location } => {
+                    code.ret(ret_location.try_into().unwrap());
+                },
+                Arm64Instr::Nop => code.nop(),
                 Arm64Instr::Mov { width, src, ref dest } => {
                     let src: RegOrSp = src.try_into().unwrap();
                     match width {
@@ -293,11 +137,9 @@ impl Backend for Arm64Backend {
                 },
                 Arm64Instr::PseudoMovImmediate32 { .. } | Arm64Instr::PseudoMovImmediate64 { .. }
                     | Arm64Instr::PseudoParams { .. } | Arm64Instr::PseudoLoadStack { .. }
-                    | Arm64Instr::PseudoStoreStack { .. } => unreachable!("internal compiler error: this pseudo-instruction should have been replaced"),
+                    | Arm64Instr::PseudoStoreStack { .. } | Arm64Instr::PseudoRet(_) => unreachable!("internal compiler error: this pseudo-instruction should have been replaced"),
             }
         }
-
-        drop(abi);
 
         exe.add_func_code(func_index, Box::new(code));
     }
