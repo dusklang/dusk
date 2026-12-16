@@ -5,8 +5,8 @@ use libc::{pthread_jit_write_protect_np, c_void, size_t};
 
 use crate::backend::{CodeBlob, Indirection};
 use crate::linker::exe::{Fixup, FixupLocationId};
-use crate::lir::arm64::{Arm64Reg, BranchOffset26, DataSize, MemoryOffset12, PairAccessOffsetImmediate};
-use crate::lir::func::{PhysicalRegister, RegisterClass};
+use crate::lir::arm64::{Arm64Reg, BranchOffset26, DataSize, IntWidth, MemoryOffset12, PairAccessOffsetImmediate};
+use crate::lir::func::{DefOperand, PhysicalRegister, RegisterClass, UseOperand};
 use crate::util::narrow;
 
 #[cfg(target_arch="aarch64")]
@@ -46,6 +46,7 @@ pub enum Reg {
 pub enum RegisterConversionError {
     WrongClass,
     OutOfRange,
+    Virtual,
 }
 
 const GPR_TABLE: [Reg; 31] = [
@@ -94,6 +95,24 @@ impl TryFrom<PhysicalRegister> for RegOrZero {
         }
     }
 }
+
+macro_rules! impl_try_from_operand_for_register_tys {
+    (@impl $src_ty:ty, ($($dest_ty:ty),*)) => {
+        $(impl TryFrom<$src_ty> for $dest_ty {
+            type Error = RegisterConversionError;
+
+            fn try_from(value: $src_ty) -> Result<Self, Self::Error> {
+                <$dest_ty>::try_from(value.reg().as_physical().ok_or(RegisterConversionError::Virtual)?)
+            }
+        })*
+    };
+
+    (($($src_ty:ty),*) -> $dest_tys:tt) => {
+        $(impl_try_from_operand_for_register_tys!(@impl $src_ty, $dest_tys);)*
+    };
+}
+
+impl_try_from_operand_for_register_tys!((UseOperand, &DefOperand) -> (Reg, RegOrSp, RegOrZero));
 
 #[allow(unused)]
 impl Reg {
@@ -348,6 +367,13 @@ impl Arm64Encoder {
 
     pub fn ldr(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, offset: MemoryOffset12) {
         self.mem_access_reg_impl(u2::new(0b01), dest.into(), src_addr, offset);
+    }
+
+    pub fn ldrs(&mut self, dest_width: IntWidth, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, offset: MemoryOffset12) {
+        match dest_width {
+            IntWidth::W32 => self.ldrs32(dest, src_addr, offset),
+            IntWidth::W64 => self.ldrs64(dest, src_addr, offset),
+        }
     }
 
     pub fn ldrs64(&mut self, dest: impl Into<RegOrZero>, src_addr: impl Into<RegOrSp>, offset: MemoryOffset12) {

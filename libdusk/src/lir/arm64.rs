@@ -176,6 +176,25 @@ pub enum Arm64Instr {
         l_shift_immediate_by_12: bool,
     },
 
+    Ldr {
+        dest: DefOperand,
+        location: UseOperand,
+        offset: MemoryOffset12,
+    },
+
+    Ldrs {
+        dest_width: IntWidth,
+        dest: DefOperand,
+        location: UseOperand,
+        offset: MemoryOffset12,
+    },
+
+    Str {
+        src: UseOperand,
+        location: UseOperand,
+        offset: MemoryOffset12,
+    },
+
     Stp {
         src1: UseOperand,
         src2: UseOperand,
@@ -224,6 +243,14 @@ impl LirInstr for Arm64Instr {
             Arm64Instr::Mov { src, dest, .. } | Arm64Instr::SubImmediate { src, dest, .. } | Arm64Instr::AddImmediate { src, dest, .. } => {
                 registrar.add_use(src);
                 registrar.add_def(dest);
+            },
+            Arm64Instr::Ldr { dest, location, .. } | Arm64Instr::Ldrs { dest, location, .. } => {
+                registrar.add_def(dest);
+                registrar.add_use(location);
+            },
+            Arm64Instr::Str { src, location, .. } => {
+                registrar.add_use(src);
+                registrar.add_use(location);
             },
             Arm64Instr::Stp { src1, src2, location, .. } => {
                 registrar.add_use(src1);
@@ -1274,6 +1301,31 @@ impl Driver {
                 if l_shift_immediate_by_12 {
                     write!(f, ", lsl #12")?;
                 }
+            },
+            Arm64Instr::Ldr { ref dest, location, offset } => {
+                let name_suffix = match offset.size() {
+                    DataSize::Bits8 => "b",
+                    DataSize::Bits16 => "h",
+                    DataSize::Bits32 | DataSize::Bits64 => "",
+                };
+                write!(f, "ldr{} {}, [{}, #{}]", name_suffix, self.display_arm64_lir_register(func, dest.reg(), offset.size().int_width()), self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?;
+            },
+            Arm64Instr::Ldrs { dest_width, ref dest, location, offset } => {
+                let name_suffix = match offset.size() {
+                    DataSize::Bits8 => "sb",
+                    DataSize::Bits16 => "sh",
+                    DataSize::Bits32 => "sw",
+                    DataSize::Bits64 => "",
+                };
+                write!(f, "ldr{} {}, [{}, #{}]", name_suffix, self.display_arm64_lir_register(func, dest.reg(), dest_width), self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?;
+            },
+            Arm64Instr::Str { src, location, offset } => {
+                let name_suffix = match offset.size() {
+                    DataSize::Bits8 => "b",
+                    DataSize::Bits16 => "h",
+                    DataSize::Bits32 | DataSize::Bits64 => "",
+                };
+                write!(f, "str{} {}, [{}, #{}]", name_suffix, self.display_arm64_lir_register(func, src.reg(), offset.size().int_width()), self.display_arm64_lir_register(func, location.reg(), IntWidth::W64), offset.offset())?;
             },
             Arm64Instr::Stp { src1, src2, location, offset, addressing_mode } => {
                 write!(f, "stp {}, {}, ", self.display_arm64_lir_register(func, src1.reg(), offset.width), self.display_arm64_lir_register(func, src2.reg(), offset.width))?;

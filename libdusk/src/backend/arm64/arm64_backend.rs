@@ -264,65 +264,79 @@ impl Backend for Arm64Backend {
                     abi.generate_call(callee_func, &mut code);
                 },
                 Arm64Instr::Mov { width, src, ref dest } => {
-                    let src = src.reg().as_physical().unwrap();
                     let src: RegOrSp = src.try_into().unwrap();
                     match width {
-                        lir::arm64::IntWidth::W32 => code.mov32(dest.reg().as_physical().unwrap().try_into().unwrap(), src),
-                        lir::arm64::IntWidth::W64 => code.mov64(dest.reg().as_physical().unwrap().try_into().unwrap(), src),
+                        lir::arm64::IntWidth::W32 => code.mov32(dest.try_into().unwrap(), src),
+                        lir::arm64::IntWidth::W64 => code.mov64(dest.try_into().unwrap(), src),
                     }
                 },
                 Arm64Instr::MovK { width, immediate, shift, src, ref dest } => {
                     debug_assert_eq!(src.reg(), dest.reg());
                     match width {
-                        lir::arm64::IntWidth::W32 => code.movk32(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
-                        lir::arm64::IntWidth::W64 => code.movk64(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W32 => code.movk32(dest.try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W64 => code.movk64(dest.try_into().unwrap(), immediate, shift),
                     }
                 },
                 Arm64Instr::MovZ { width, immediate, shift, ref dest } => {
                     match width {
-                        lir::arm64::IntWidth::W32 => code.movz32(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
-                        lir::arm64::IntWidth::W64 => code.movz64(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W32 => code.movz32(dest.try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W64 => code.movz64(dest.try_into().unwrap(), immediate, shift),
                     }
                 },
                 Arm64Instr::MovN { width, immediate, shift, ref dest } => {
                     match width {
-                        lir::arm64::IntWidth::W32 => code.movn32(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
-                        lir::arm64::IntWidth::W64 => code.movn64(dest.reg().as_physical().unwrap().try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W32 => code.movn32(dest.try_into().unwrap(), immediate, shift),
+                        lir::arm64::IntWidth::W64 => code.movn64(dest.try_into().unwrap(), immediate, shift),
                     }
                 },
                 Arm64Instr::PseudoLoadStack { size, is_signed, ref dest, location } => {
-                    abi.generate_stack_load(size, is_signed, dest.reg().as_physical().unwrap().try_into().unwrap(), location, &mut code);
+                    abi.generate_stack_load(size, is_signed, dest.try_into().unwrap(), location, &mut code);
                 },
                 Arm64Instr::PseudoStoreStack { size, src, location } => {
-                    abi.generate_stack_store(size, src.reg().as_physical().unwrap().try_into().unwrap(), location, &mut code);
+                    abi.generate_stack_store(size, src.try_into().unwrap(), location, &mut code);
                 },
                 Arm64Instr::SubImmediate { width, ref dest, src, immediate, l_shift_immediate_by_12 } => {
-                    let dest: RegOrSp = dest.reg().as_physical().unwrap().try_into().unwrap();
-                    let src: RegOrSp = src.reg().as_physical().unwrap().try_into().unwrap();
+                    let dest: RegOrSp = dest.try_into().unwrap();
+                    let src: RegOrSp = src.try_into().unwrap();
                     match width {
                         lir::arm64::IntWidth::W32 => code.sub32_imm(l_shift_immediate_by_12, dest, src, immediate),
                         lir::arm64::IntWidth::W64 => code.sub64_imm(l_shift_immediate_by_12, dest, src, immediate),
                     }
                 },
                 Arm64Instr::AddImmediate { width, ref dest, src, immediate, l_shift_immediate_by_12 } => {
-                    let dest: RegOrSp = dest.reg().as_physical().unwrap().try_into().unwrap();
-                    let src: RegOrSp = src.reg().as_physical().unwrap().try_into().unwrap();
+                    let dest: RegOrSp = dest.try_into().unwrap();
+                    let src: RegOrSp = src.try_into().unwrap();
                     match width {
                         lir::arm64::IntWidth::W32 => code.add32_imm(l_shift_immediate_by_12, dest, src, immediate),
                         lir::arm64::IntWidth::W64 => code.add64_imm(l_shift_immediate_by_12, dest, src, immediate),
                     }
                 },
                 Arm64Instr::Stp { src1, src2, location, offset, addressing_mode } => {
-                    let src1 = src1.reg().as_physical().unwrap().try_into().unwrap();
-                    let src2 = src2.reg().as_physical().unwrap().try_into().unwrap();
-                    let location: RegOrSp = location.reg().as_physical().unwrap().try_into().unwrap();
+                    let src1 = src1.try_into().unwrap();
+                    let src2 = src2.try_into().unwrap();
+                    let location: RegOrSp = location.try_into().unwrap();
                     code.stp(addressing_mode.into(), src1, src2, location, offset);
                 },
                 Arm64Instr::Ldp { ref dest1, ref dest2, location, offset, addressing_mode } => {
-                    let dest1 = dest1.reg().as_physical().unwrap().try_into().unwrap();
-                    let dest2 = dest2.reg().as_physical().unwrap().try_into().unwrap();
-                    let location: RegOrSp = location.reg().as_physical().unwrap().try_into().unwrap();
+                    let dest1 = dest1.try_into().unwrap();
+                    let dest2 = dest2.try_into().unwrap();
+                    let location: RegOrSp = location.try_into().unwrap();
                     code.ldp(addressing_mode.into(), dest1, dest2, location, offset);
+                },
+                Arm64Instr::Ldr { ref dest, location, offset } => {
+                    let dest: RegOrZero = dest.try_into().unwrap();
+                    let location: RegOrSp = location.try_into().unwrap();
+                    code.ldr(dest, location, offset);
+                },
+                Arm64Instr::Ldrs { dest_width, ref dest, location, offset } => {
+                    let dest: RegOrZero = dest.try_into().unwrap();
+                    let location: RegOrSp = location.try_into().unwrap();
+                    code.ldrs(dest_width, dest, location, offset);
+                },
+                Arm64Instr::Str { src, location, offset } => {
+                    let src: RegOrZero = src.try_into().unwrap();
+                    let location: RegOrSp = location.try_into().unwrap();
+                    code.str(src, location, offset);
                 },
                 Arm64Instr::PseudoMovImmediate32 { .. } | Arm64Instr::PseudoMovImmediate64 { .. } | Arm64Instr::PseudoParams { .. } => unreachable!("internal compiler error: this pseudo-instruction should have been replaced"),
             }
