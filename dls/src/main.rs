@@ -14,14 +14,14 @@ use libdusk::new_code::NewCode;
 use libdusk::type_provider::{RealTypeProvider, TypeProvider, MockStateCommand, MockTypeProvider};
 use lsp_server::{Connection, Message, Request, RequestId, ExtractError, Notification, Response};
 use lsp_types::notification::{PublishDiagnostics, DidOpenTextDocument, Notification as NotificationTrait, DidChangeTextDocument, DidCloseTextDocument};
-use lsp_types::request::{Completion, ResolveCompletionItem, HoverRequest};
-use lsp_types::{ServerCapabilities, CompletionOptions, WorkspaceServerCapabilities, WorkspaceFoldersServerCapabilities, TextDocumentSyncKind, Diagnostic, Uri, DidOpenTextDocumentParams, Position, Range, Location, DiagnosticRelatedInformation, DiagnosticSeverity, PublishDiagnosticsParams, CompletionParams, CompletionItem, Documentation, DidCloseTextDocumentParams, DidChangeTextDocumentParams, CompletionResponse, CompletionItemKind, HoverProviderCapability, HoverParams, Hover, MarkupContent, HoverContents, MarkupKind};
+use lsp_types::request::{Completion, GotoDefinition, HoverRequest, ResolveCompletionItem};
+use lsp_types::{CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse, Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, Documentation, GotoDefinitionParams, Hover, HoverContents, HoverParams, HoverProviderCapability, Location, MarkupContent, MarkupKind, OneOf, Position, PublishDiagnosticsParams, Range, ServerCapabilities, TextDocumentSyncKind, Uri, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities};
 use url::Url;
 
 use libdusk::source_info::{SourceFileId, SourceRange, SourceMap};
 use libdusk::driver::{CompilerMode, DRIVER, Driver};
 use libdusk::dvm;
-use dusk_proc_macros::ef;
+use dusk_proc_macros::{df, ef};
 use libdusk::target::{Arch, OperatingSystem};
 
 fn break_lines(text: String) -> Vec<String> {
@@ -234,6 +234,51 @@ impl Server {
             item.documentation = Some(Documentation::String("A type".into()));
         }
         item
+    }
+
+    fn definition_resolve(&self, params: GotoDefinitionParams) -> Option<Location> {
+        let url = &params.text_document_position_params.text_document.uri;
+        let (driver, tp) = self.analyze_file(url);
+        let pos = lsp_pos_to_dusk_pos(&driver, url, params.text_document_position_params.position);
+        // TODO: this is preposterously stupid
+        let mut item = None;
+        for (id, range) in driver.mutable_state.try_read().unwrap().ast.source_ranges.iter_enumerated() {
+            if range.contains(pos) {
+                item = Some(id);
+                break;
+            }
+        }
+
+        let Some(item) = item else {
+            return None;
+        };
+
+        match driver.mutable_state.try_read().unwrap().ast.items[item] {
+            Item::Expr(expr) => {
+                match ef!(driver, expr.ast) {
+                    Expr::DeclRef { id, .. } => {
+                        if let Some(tp) = &tp
+                            && let Some(overload) = *tp.selected_overload(id)
+                        {
+                            let (file, range) = dusk_range_to_lsp_range(&driver, df!(driver, overload.range))?;
+                            let url = driver.src_map.files[file].location.as_url()?;
+                            Some(Location::new(Uri::from_str(url.as_str()).ok()?, range))
+                        } else {
+                            None
+                        }
+                    },
+                    _ => None,
+                }
+            },
+            Item::Decl(decl) => {
+                let (file, range) = dusk_range_to_lsp_range(&driver, df!(driver, decl.range))?;
+                let url = driver.src_map.files[file].location.as_url()?;
+                Some(Location::new(Uri::from_str(url.as_str()).ok()?, range))
+            },
+            Item::Attr(_attr) => {
+                None
+            },
+        }
     }
 
     fn hover_resolve(&self, params: HoverParams) -> Option<Hover> {
@@ -577,6 +622,7 @@ impl Server {
                         "textDocument/completion": Completion => completion;
                         "completionItem/resolve": ResolveCompletionItem => completion_resolve;
                         "textDocument/hover": HoverRequest => hover_resolve;
+                        "textDocument/definition": GotoDefinition => definition_resolve;
                     }
                 },
                 Message::Response(response) => {
@@ -622,6 +668,7 @@ fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
             }
         ),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
         workspace: Some(
             WorkspaceServerCapabilities {
                 workspace_folders: Some(WorkspaceFoldersServerCapabilities {
