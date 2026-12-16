@@ -431,6 +431,9 @@ impl Linker for PELinker {
                 PEFixupTarget::RDataSectionOffset(offset) => {
                     (rdata_section.rva + offset, Indirection::Indirect)
                 },
+                PEFixupTarget::DuskFunc(func) => {
+                    (text_section.rva + exe_code_layout.func_offset(func), Indirection::Indirect)
+                },
             }
         });
 
@@ -594,6 +597,7 @@ struct DllProcHandle {
 enum PEFixupTarget {
     ImportedProc(ImportedSymbolId),
     RDataSectionOffset(usize),
+    DuskFunc(ExeFuncId),
 }
 
 #[derive(Default)]
@@ -656,8 +660,8 @@ impl Exe for PEExe {
         self.fixup_targets.push(PEFixupTarget::ImportedProc(symbol))
     }
 
-    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupTargetId {
-        todo!("Dusk function usage")
+    fn use_dusk_func(&mut self, func: ExeFuncId) -> FixupTargetId {
+        self.fixup_targets.push(PEFixupTarget::DuskFunc(func))
     }
 
     fn use_cstring(&mut self, string: &CStr) -> FixupTargetId {

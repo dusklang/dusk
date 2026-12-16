@@ -393,6 +393,7 @@ impl ElfLinker {
 
 enum ElfFixupTarget {
     CStringSectionOffset(usize),
+    DuskFunc(ExeFuncId),
 }
 
 #[derive(Default)]
@@ -436,10 +437,8 @@ impl Exe for ElfExe {
         // self.fixup_targets.push(MachOFixupLocation::GotEntry(got_entry))
     }
 
-    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupTargetId {
-        todo!("Dusk function usage")
-        // let got_entry = self.add_got_entry(symbol);
-        // self.fixup_targets.push(MachOFixupLocation::GotEntry(got_entry))
+    fn use_dusk_func(&mut self, func: ExeFuncId) -> FixupTargetId {
+        self.fixup_targets.push(ElfFixupTarget::DuskFunc(func))
     }
 
     fn use_cstring(&mut self, string: &CStr) -> FixupTargetId {
@@ -970,6 +969,7 @@ impl Linker for ElfLinker {
         let code = exe.code.perform_fixups(&exe_code_layout, text_section_pos as usize, |fixup| {
             match exe.fixup_targets[fixup] {
                 ElfFixupTarget::CStringSectionOffset(offset) => (rodata_section_pos.unwrap() as usize + offset, Indirection::Indirect),
+                ElfFixupTarget::DuskFunc(func) => (text_section_pos as usize + exe_code_layout.func_offset(func), Indirection::Indirect),
             }
         });
 
