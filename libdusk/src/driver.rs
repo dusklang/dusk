@@ -87,7 +87,7 @@ impl Driver {
 }
 impl Driver {
     pub fn eval_expr(&self, expr: ExprId, tp: &dyn TypeProvider) -> Result<Const, EvalError> {
-        let func = self.build_standalone_expr(expr, tp);
+        let func = self.build_standalone_expr(expr, tp).ok_or_else(|| EvalError::MirGeneration)?;
         let function_ref = FunctionRef::Ref(func);
         let val = self.call(function_ref, Vec::new(), Vec::new())?;
         Ok(self.value_to_const(val, tp.ty(expr).clone()))

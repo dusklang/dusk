@@ -180,12 +180,6 @@ impl Const {
     }
 }
 
-impl From<Result<Const, EvalError>> for Const {
-    fn from(value: Result<Const, EvalError>) -> Self {
-        value.unwrap_or(Const::Invalid)
-    }
-}
-
 #[derive(Default, Debug, Clone)]
 pub struct ValueNamespace {
     name_usages: HashMap<String, u16>,
@@ -331,7 +325,7 @@ pub struct Mir {
     pub statics: ConcurrentIndexVec<StaticId, Static>,
     pub extern_mods: papaya::HashMap<ExternModId, ExternMod>,
     pub enums: papaya::HashMap<EnumId, EnumLayout>,
-    decls: papaya::HashMap<DeclId, Decl>,
+    decls: papaya::HashMap<DeclId, Option<Decl>>,
 }
 
 #[derive(Debug)]
@@ -722,7 +716,7 @@ impl Driver {
 }
 
 impl Driver {
-    pub fn build_standalone_expr(&self, expr: ExprId, tp: &dyn TypeProvider) -> Function {
+    pub fn build_standalone_expr(&self, expr: ExprId, tp: &dyn TypeProvider) -> Option<Function> {
         let func_ty = FunctionType { param_tys: Vec::new(), return_ty: Box::new(tp.ty(expr).clone()), has_c_variadic_param: false };
         self.build_function(None, func_ty, FunctionBody::Expr(expr), empty_range(), empty_range(), false, tp)
     }
@@ -770,16 +764,16 @@ impl Driver {
 }
 
 impl Driver {
-    fn get_decl(&self, id: DeclId, tp: &dyn TypeProvider) -> Decl {
+    fn get_decl(&self, id: DeclId, tp: &dyn TypeProvider) -> Option<Decl> {
         if let Some(decl) = self.mir.decls.pin().get(&id) { return decl.clone(); }
-        match df!(id.ast) {
+        let decl = match df!(id.ast) {
             ast::Decl::Function { ref params, scope, ref generic_params, .. } => {
                 // Add placeholder function to reserve ID ahead of time
                 let params = params.clone();
                 let generic_params = generic_params.clone();
                 let get = self.mir.functions.push(OnceLock::new());
                 let decl = Decl::Function { get };
-                self.mir.decls.pin().insert(id, decl.clone());
+                self.mir.decls.pin().insert(id, Some(decl.clone()));
 
                 let func_ty = self.decl_type(&self.mutable_state.try_read().unwrap(), id, tp).as_function().unwrap().clone();
                 let name = self.mutable_state.try_read().unwrap().ast.names[id];
@@ -822,8 +816,13 @@ impl Driver {
                 for test_case in compiler_test_cases {
                     self.mir.compiler_test_cases.push(test_case);
                 }
-                self.mir.functions[get].set(func).expect("function value set multiple times");
-                decl
+
+                if let Some(func) = func {
+                    self.mir.functions[get].set(func).expect("function value set multiple times");
+                    Some(decl)
+                } else {
+                    None
+                }
             },
             ast::Decl::FunctionPrototype { extern_func, .. } => {
                 let decl = if let Some(extern_func) = extern_func {
@@ -835,48 +834,34 @@ impl Driver {
                     self.diag.push(err);
                     Decl::Invalid
                 };
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(decl)
             },
             ast::Decl::ObjcClassRef { extern_mod, index } => {
                 self.resolve_extern_mod(extern_mod, tp);
                 let decl = Decl::ObjcClassRef { extern_mod, index };
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(decl)
             },
             ast::Decl::Stored { id: index, .. } | ast::Decl::LoopBinding { id: index, .. } => {
-                let decl = Decl::Stored(index);
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::Stored(index))
             },
             ast::Decl::Parameter { index } => {
-                let decl = Decl::Parameter { index };
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::Parameter { index })
             },
             ast::Decl::PatternBinding { context, scrutinee, root_scrutinee, .. } => {
-                let decl = Decl::PatternBinding { context, scrutinee, root_scrutinee };
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::PatternBinding { context, scrutinee, root_scrutinee })
             },
             ast::Decl::LegacyIntrinsic { intr, function_like, .. } => {
                 let mut ty = self.decl_type(&self.mutable_state.try_read().unwrap(), id, tp);
                 if function_like {
                     ty = ty.return_ty().unwrap().clone();
                 }
-                let decl = Decl::LegacyIntrinsic(intr, ty);
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::LegacyIntrinsic(intr, ty))
             },
             ast::Decl::Intrinsic(intr) => {
-                let decl = Decl::Intrinsic(intr);
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::Intrinsic(intr))
             },
             ast::Decl::MethodIntrinsic(intr) => {
-                let decl = Decl::MethodIntrinsic(intr);
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::MethodIntrinsic(intr))
             },
             ast::Decl::Static(expr) => {
                 let name = self.display_item(None, id).to_string();
@@ -884,42 +869,34 @@ impl Driver {
                 let statik = self.mir.statics.push(
                     Static {
                         name,
-                        val: konst.into(),
+                        val: konst.ok()?,
                     }
                 );
-                let decl = Decl::Static(statik);
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::Static(statik))
             },
             ast::Decl::Const { assigned_expr: root_expr, .. } => {
                 let konst = self.eval_expr(root_expr, tp);
-
-                // TODO: Deal with cycles!
-                let decl = Decl::Const(konst.into());
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::Const(konst.ok()?))
             },
             ast::Decl::Field { index, .. } => {
-                let decl = Decl::Field { index };
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::Field { index })
             },
             ast::Decl::InternalField(field) => {
-                let decl = Decl::InternalField(field);
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::InternalField(field))
             },
             ast::Decl::Variant { enuum, index, payload_ty } => {
                 let payload_ty = payload_ty.map(|ty| tp.get_evaluated_type(ty).clone());
-                Decl::Variant { enuum, index, payload_ty }
+                Some(Decl::Variant { enuum, index, payload_ty })
             },
             ast::Decl::GenericParam(param) => {
-                let decl = Decl::GenericParam(param);
-                self.mir.decls.pin().insert(id, decl.clone());
-                decl
+                Some(Decl::GenericParam(param))
             },
             ast::Decl::ReturnValue => panic!("Can't get_decl() the return_value decl"),
-        }
+        };
+
+        self.mir.decls.pin().insert(id, decl.clone());
+
+        decl
     }
 }
 
@@ -1397,7 +1374,7 @@ impl Driver {
 }
 
 impl Driver {
-    fn build_function(&self, name: Option<Sym>, func_ty: FunctionType, body: FunctionBody, params: Range<DeclId>, generic_params: Range<GenericParamId>, is_comptime: bool, tp: &dyn TypeProvider) -> Function {
+    fn build_function(&self, name: Option<Sym>, func_ty: FunctionType, body: FunctionBody, params: Range<DeclId>, generic_params: Range<GenericParamId>, is_comptime: bool, tp: &dyn TypeProvider) -> Option<Function> {
         debug_assert_ne!(func_ty.return_ty.as_ref(), &Type::Error, "can't build MIR function with Error return type");
 
         let mut value_namespace = ValueNamespace::default();
@@ -1459,10 +1436,10 @@ impl Driver {
         let ctx = Context::new(0, DataDest::Ret, ControlDest::Unreachable);
         match body {
             FunctionBody::Expr(expr) => {
-                self.build_expr(&mut b, expr, ctx, tp);
+                self.build_expr(&mut b, expr, ctx, tp)?;
             },
             FunctionBody::Scope { scope, .. } => {
-                self.build_scope(&mut b, scope, ctx, tp);
+                self.build_scope(&mut b, scope, ctx, tp)?;
             },
             FunctionBody::ConstantInstruction { parent_func, instr } => {
                 let instruction = parent_func.instrs[instr].kind.clone();
@@ -1501,7 +1478,7 @@ impl Driver {
         if !b.func.is_comptime {
             self.check_no_comptime_calls(&b.func);
         }
-        b.func
+        Some(b.func)
     }
 }
 
@@ -1915,16 +1892,18 @@ impl Driver {
                 if self.instruction_is_nontrivial_const(cursor.func, instr) && !cursor.func.poisoned_instrs.contains(&instr) {
                     let ty = cursor.func.type_of_instr(instr).clone();
                     let func_ty = FunctionType { param_tys: vec![], has_c_variadic_param: false, return_ty: Box::new(ty.clone()) };
-                    let new_func = self.build_function(cursor.func.name, func_ty, FunctionBody::ConstantInstruction { parent_func: cursor.func, instr }, empty_range(), empty_range(), true, tp);
-                    let Ok(result) = self.call(FunctionRef::Ref(new_func), Vec::new(), Vec::new()) else {
+                    if let Some(new_func) = self.build_function(cursor.func.name, func_ty, FunctionBody::ConstantInstruction { parent_func: cursor.func, instr }, empty_range(), empty_range(), true, tp)
+                        && let Ok(result) = self.call(FunctionRef::Ref(new_func), Vec::new(), Vec::new())
+                    {
+                        let konst = self.value_to_const(result, ty);
+                        cursor.replace_instr(InstrKind::Const(konst));
+                        did_something = true
+                    } else {
                         // Make sure we won't repeatedly try and fail to const-eval this instruction.
                         cursor.func.poisoned_instrs.insert(instr);
                         did_something = true;
                         continue;
-                    };
-                    let konst = self.value_to_const(result, ty);
-                    cursor.replace_instr(InstrKind::Const(konst));
-                    did_something = true;
+                    }
                 }
             }
         }
@@ -2151,10 +2130,10 @@ impl Driver {
 }
 
 impl Driver {
-    fn build_scope_item(&self, b: &mut FunctionBuilder, item: ScopedItem, tp: &dyn TypeProvider) {
+    fn build_scope_item(&self, b: &mut FunctionBuilder, item: ScopedItem, tp: &dyn TypeProvider) -> Option<()> {
         match item {
             ScopedItem::Expr { expr, .. } => {
-                self.build_expr(b, expr, Context::new(0, DataDest::Void, ControlDest::Continue), tp);
+                self.build_expr(b, expr, Context::new(0, DataDest::Void, ControlDest::Continue), tp)?;
             },
             ScopedItem::Decl(decl) => {
                 let ms = self.mutable_state.try_read().unwrap();
@@ -2165,7 +2144,7 @@ impl Driver {
                         let name = self.display_item(None, decl).to_string();
                         let location = self.push_instr_with_name(b, InstrKind::Alloca(ty), decl, name);
                         b.stored_decl_locs.push_at(id, location);
-                        let val = self.build_expr(b, root_expr, Context::new(0, DataDest::Read, ControlDest::Continue), tp);
+                        let val = self.build_expr(b, root_expr, Context::new(0, DataDest::Read, ControlDest::Continue), tp)?;
                         let instr = self.handle_indirection(b, val);
                         let range = self.get_range_with_mir_ctx(location, Some(&b.func)) + self.get_range_with_mir_ctx(instr, Some(&b.func));
                         self.push_instr(b, InstrKind::Store { location, value: instr }, range);
@@ -2175,13 +2154,15 @@ impl Driver {
                 }
             },
         }
+
+        Some(())
     }
 
-    fn build_scope(&self, b: &mut FunctionBuilder, scope: ImperScopeId, ctx: Context, tp: &dyn TypeProvider) -> IndirectValue {
+    fn build_scope(&self, b: &mut FunctionBuilder, scope: ImperScopeId, ctx: Context, tp: &dyn TypeProvider) -> Option<IndirectValue> {
         let len = self.mutable_state.try_read().unwrap().ast.imper_scopes[scope].items.len();
         for i in 0..len {
             let item = self.mutable_state.try_read().unwrap().ast.imper_scopes[scope].items[i];
-            self.build_scope_item(b, item, tp);
+            self.build_scope_item(b, item, tp)?;
         }
         let terminal_expr = self.mutable_state.try_read().unwrap().ast.imper_scopes[scope].terminal_expr;
         self.build_expr(b, terminal_expr, ctx, tp)
@@ -2198,7 +2179,7 @@ impl Driver {
 }
 
 impl Driver {
-    fn get_callee_declref(&self, b: &mut FunctionBuilder, tp: &dyn TypeProvider, callee_id: ExprId) -> DeclRef {
+    fn get_callee_declref(&self, b: &mut FunctionBuilder, tp: &dyn TypeProvider, callee_id: ExprId) -> Option<DeclRef> {
         let ms = self.mutable_state.try_read().unwrap();
         let callee = ef!(@ms, &callee_id.ast);
         if let &Expr::DeclRef { id, .. } = callee {
@@ -2209,14 +2190,14 @@ impl Driver {
         }
     }
 
-    fn get(&self, b: &mut FunctionBuilder, decl_ref_id: DeclRefId, tp: &dyn TypeProvider) -> DeclRef {
-        let id = tp.selected_overload(decl_ref_id).expect("No overload found!");
+    fn get(&self, b: &mut FunctionBuilder, decl_ref_id: DeclRefId, tp: &dyn TypeProvider) -> Option<DeclRef> {
+        let id = tp.selected_overload(decl_ref_id).clone()?;
         let generic_params = self.mutable_state.try_read().unwrap().tir_builder.decls[id].generic_params.clone();
         let generic_arguments = tp.generic_arguments(decl_ref_id).as_ref().unwrap_or(&Vec::new()).clone();
         assert_eq!(generic_params.end - generic_params.start, generic_arguments.len());
         let expr = self.mutable_state.try_read().unwrap().ast.decl_refs[decl_ref_id].expr;
         let name = self.display_item(None, id).to_string();
-        match self.get_decl(id, tp) {
+        let decl_ref = match self.get_decl(id, tp)? {
             Decl::Function { get } => DeclRef::Function { func: get, generic_args: generic_arguments },
             Decl::ExternFunction(func) => {
                 assert!(generic_arguments.is_empty());
@@ -2230,7 +2211,7 @@ impl Driver {
             },
             Decl::PatternBinding { context, scrutinee, root_scrutinee  } => {
                 let context_val = tp.pattern_matching_context(context).as_ref().expect("must set pattern matching context before MIR generation");
-                let scrutinee_value = self.get_scrutinee_value(b, tp, root_scrutinee, scrutinee, context_val, context);
+                let scrutinee_value = self.get_scrutinee_value(b, tp, root_scrutinee, scrutinee, context_val, context)?;
                 DeclRef::Value(scrutinee_value)
             },
             Decl::Parameter { index } => {
@@ -2267,7 +2248,7 @@ impl Driver {
             Decl::Field { index } => {
                 let base = self.get_base(decl_ref_id);
                 let base_ty = tp.ty(base);
-                let mut base = self.build_expr(b, base, Context::default(), tp);
+                let mut base = self.build_expr(b, base, Context::default(), tp)?;
                 if matches!(base_ty, Type::Pointer(_)) {
                     base.indirection += 1;
                 }
@@ -2281,7 +2262,7 @@ impl Driver {
             },
             Decl::InternalField(field) => {
                 let base = self.get_base(decl_ref_id);
-                let base = self.build_expr(b, base, Context::default(), tp);
+                let base = self.build_expr(b, base, Context::default(), tp)?;
                 let base = self.handle_indirection(b, base);
                 DeclRef::Value(self.push_instr(b, InstrKind::InternalFieldAccess { val: base, field }, expr).direct())
             },
@@ -2296,7 +2277,8 @@ impl Driver {
                 }
             },
             Decl::Invalid => panic!("INVALID DECL"),
-        }
+        };
+        Some(decl_ref)
     }
 
     fn build_if_expr_recurse(&self, b: &mut FunctionBuilder, condition: ExprId, then_scope: ImperScopeId, true_block: BlockId, false_block: BlockId, post_block: BlockId, pass_value_as_argument: bool, ctx: Context, tp: &dyn TypeProvider) {
@@ -2523,7 +2505,7 @@ impl FunctionBuilder {
 }
 
 impl Driver {
-    fn build_if_expr(&self, b: &mut FunctionBuilder, _expr: ExprId, ty: Type, condition: ExprId, then_scope: ImperScopeId, else_scope: Option<ImperScopeId>, ctx: Context, tp: &dyn TypeProvider) -> IndirectValue {
+    fn build_if_expr(&self, b: &mut FunctionBuilder, _expr: ExprId, ty: Type, condition: ExprId, then_scope: ImperScopeId, else_scope: Option<ImperScopeId>, ctx: Context, tp: &dyn TypeProvider) -> Option<IndirectValue> {
         let true_block = b.func.create_block();
         let mut false_block: BlockId = b.func.create_block();
         if matches!(ctx.data, DataDest::Read) {
@@ -2568,11 +2550,11 @@ impl Driver {
                 }
             }
 
-            self.build_scope(b, cur, scope_ctx, tp);
+            self.build_scope(b, cur, scope_ctx, tp)?;
             next_scope = None;
         }
 
-        if we_own_post_block {
+        let value = if we_own_post_block {
             b.start_block(post_block);
             if pass_value_as_argument {
                 // TODO: this might be the wrong type if indirection != 0
@@ -2584,10 +2566,11 @@ impl Driver {
             }
         } else {
             VOID_VALUE.direct()
-        }
+        };
+        Some(value)
     }
 
-    fn build_expr(&self, b: &mut FunctionBuilder, expr: ExprId, ctx: Context, tp: &dyn TypeProvider) -> IndirectValue {
+    fn build_expr(&self, b: &mut FunctionBuilder, expr: ExprId, ctx: Context, tp: &dyn TypeProvider) -> Option<IndirectValue> {
         let ty = self.get_canonical_type(tp, expr);
 
         let expr_val = {
@@ -2610,7 +2593,7 @@ impl Driver {
                     rhs,
                     ctx,
                     tp,
-                );
+                )?;
                 let instr = self.handle_indirection(b, val);
                 return self.build_expr(
                     b,
@@ -2620,7 +2603,7 @@ impl Driver {
                 );
             },
             Expr::DeclRef { id, .. } => {
-                let decl_ref = self.get(b, id, tp);
+                let decl_ref = self.get(b, id, tp)?;
 
                 match decl_ref {
                     DeclRef::Function { func, generic_args } => {
@@ -2637,13 +2620,15 @@ impl Driver {
             },
             Expr::Call { callee, ref arguments } => {
                 let arguments = arguments.clone();
-                let decl_ref = self.get_callee_declref(b, tp, callee);
+                let decl_ref = self.get_callee_declref(b, tp, callee)?;
 
-                fn get_args(d: &Driver, b: &mut FunctionBuilder, tp: &dyn TypeProvider, arguments: &[ExprId]) -> SmallVec<[ValueId; 2]> {
-                    arguments.iter().map(|&argument| {
-                        let val = d.build_expr(b, argument, Context::default(), tp);
-                        d.handle_indirection(b, val)
-                    }).collect()
+                fn get_args(d: &Driver, b: &mut FunctionBuilder, tp: &dyn TypeProvider, arguments: &[ExprId]) -> Option<SmallVec<[ValueId; 2]>> {
+                    let mut args = SmallVec::new();
+                    for &argument in arguments {
+                        let val = d.build_expr(b, argument, Context::default(), tp)?;
+                        args.push(d.handle_indirection(b, val));
+                    }
+                    Some(args)
                 }
 
                 match decl_ref {
@@ -2651,7 +2636,7 @@ impl Driver {
                         let Expr::DeclRef { id: decl_ref_id, .. } = ef!(callee.ast) else {
                             panic!("expected declref callee");
                         };
-                        let mut arguments = get_args(self, b, tp, &arguments);
+                        let mut arguments = get_args(self, b, tp, &arguments)?;
                         // Handle method calls.
                         // TODO: comparing the number of arguments to the number of parameters to determine whether this is a method call is kind of a horrible hack
                         // TODO: unify code here with the near-identical `DeclRef::MethodIntrinsic` case
@@ -2660,7 +2645,7 @@ impl Driver {
                             let base_ty = tp.ty(base);
                             let self_ty = self.mir.function_sigs.pin().get(&func).unwrap().ty.param_tys.first().unwrap().clone();
                             let indirection = !base_ty.trivially_convertible_to(&self_ty) as i8;
-                            let base = self.build_expr(b, base, Context::new(indirection, DataDest::Read, ControlDest::Continue), tp);
+                            let base = self.build_expr(b, base, Context::new(indirection, DataDest::Read, ControlDest::Continue), tp)?;
                             let base = self.handle_indirection(b, base);
 
                             arguments.insert(0, base);
@@ -2668,7 +2653,7 @@ impl Driver {
                         self.push_call(b, CallKind::Call { func, arguments, generic_arguments: generic_args }, expr).direct()
                     },
                     DeclRef::ExternFunction { func } => {
-                        let arguments = get_args(self, b, tp, &arguments);
+                        let arguments = get_args(self, b, tp, &arguments)?;
                         self.push_call(b, CallKind::ExternCall { arguments, func }, expr).direct()
                     },
                     DeclRef::LegacyIntrinsic { intrinsic, ty } => match intrinsic {
@@ -2717,7 +2702,7 @@ impl Driver {
                                 if pass_value_as_argument {
                                     b.push_param(ty).direct()
                                 } else {
-                                    return VOID_VALUE.direct()
+                                    return Some(VOID_VALUE.direct())
                                 }
                             }
                         },
@@ -2765,7 +2750,7 @@ impl Driver {
                                 if pass_value_as_argument {
                                     b.push_param(ty).direct()
                                 } else {
-                                    return VOID_VALUE.direct()
+                                    return Some(VOID_VALUE.direct())
                                 }
                             }
                         },
@@ -2775,7 +2760,7 @@ impl Driver {
                             if let DataDest::Branch(true_block, false_block) = ctx.data {
                                 return self.build_expr(b, operand, Context::new(0, DataDest::Branch(false_block, true_block), ctx.control), tp)
                             } else {
-                                let operand = self.build_expr(b, operand, Context::default(), tp);
+                                let operand = self.build_expr(b, operand, Context::default(), tp)?;
                                 self.push_instr(b, InstrKind::LogicalNot(operand.value), expr).direct()
                             }
                         },
@@ -2788,10 +2773,10 @@ impl Driver {
 
                             let ty = tp.ty(lhs).clone();
 
-                            let address = self.build_expr(b, lhs, Context::new(1, DataDest::Read, ControlDest::Continue), tp);
+                            let address = self.build_expr(b, lhs, Context::new(1, DataDest::Read, ControlDest::Continue), tp)?;
                             let address = self.handle_indirection(b, address);
                             let loaded = self.push_instr(b, InstrKind::Load(address), lhs);
-                            let modifier = self.build_expr(b, rhs, Context::default(), tp);
+                            let modifier = self.build_expr(b, rhs, Context::default(), tp)?;
                             let modifier = self.handle_indirection(b, modifier);
                             let intr = match intrinsic {
                                 LegacyIntrinsic::MultAssign => LegacyIntrinsic::Mult,
@@ -2810,12 +2795,12 @@ impl Driver {
                             self.push_instr(b, InstrKind::Store { location: address, value }, expr).direct()
                         },
                         intrinsic => {
-                            let arguments = get_args(self, b, tp, &arguments);
+                            let arguments = get_args(self, b, tp, &arguments)?;
                             self.push_call(b, CallKind::LegacyIntrinsic { arguments, ty, intr: intrinsic }, expr).direct()
                         }
                     },
                     DeclRef::Intrinsic(intr) => {
-                        let arguments = get_args(self, b, tp, &arguments);
+                        let arguments = get_args(self, b, tp, &arguments)?;
                         self.push_call(b, CallKind::Intrinsic { arguments, intr }, expr).direct()
                     },
                     DeclRef::MethodIntrinsic(intr) => {
@@ -2827,14 +2812,14 @@ impl Driver {
                         let self_ty = self.mutable_state.try_read().unwrap().ast.intrinsics[intr].param_tys[0];
                         let self_ty = tp.get_evaluated_type(self_ty);
                         let indirection = !base_ty.trivially_convertible_to(self_ty) as i8;
-                        let base = self.build_expr(b, base, Context::new(indirection, DataDest::Read, ControlDest::Continue), tp);
+                        let base = self.build_expr(b, base, Context::new(indirection, DataDest::Read, ControlDest::Continue), tp)?;
                         let base = self.handle_indirection(b, base);
-                        let mut arguments = get_args(self, b, tp, &arguments);
+                        let mut arguments = get_args(self, b, tp, &arguments)?;
                         arguments.insert(0, base);
                         self.push_call(b, CallKind::Intrinsic { arguments, intr }, expr).direct()
                     },
                     DeclRef::EnumVariantWithPayload { enuum, index, .. } => {
-                        let arguments = get_args(self, b, tp, &arguments);
+                        let arguments = get_args(self, b, tp, &arguments)?;
                         self.push_instr(b, InstrKind::Variant { enuum, index, payload: arguments[0] }, expr).direct()
                     },
                     DeclRef::Value(_) => todo!("calling function pointers is not yet supported"),
@@ -2846,7 +2831,7 @@ impl Driver {
                 match tp.cast_method(cast_id) {
                     CastMethod::Noop => return self.build_expr(b, operand, ctx, tp),
                     CastMethod::Reinterpret => {
-                        let value = self.build_expr(b, operand, Context::default(), tp);
+                        let value = self.build_expr(b, operand, Context::default(), tp)?;
                         let value = self.handle_indirection(b, value);
                         self.push_instr(b, InstrKind::Reinterpret(value, dest_ty), expr).direct()
                     },
@@ -2857,7 +2842,7 @@ impl Driver {
                             (a, b) => panic!("Internal compiler error: found invalid cast types while generating MIR ({:?}, {:?})", a, b)
                         };
                         let (src_bit_width, dest_bit_width) = (src_width.bit_width(self.arch), dest_width.bit_width(self.arch));
-                        let value = self.build_expr(b, operand, Context::default(), tp);
+                        let value = self.build_expr(b, operand, Context::default(), tp)?;
                         let value = self.handle_indirection(b, value);
 
                         match src_bit_width.cmp(&dest_bit_width) {
@@ -2879,17 +2864,17 @@ impl Driver {
                         }.direct()
                     },
                     CastMethod::Float => {
-                        let value = self.build_expr(b, operand, Context::default(), tp);
+                        let value = self.build_expr(b, operand, Context::default(), tp)?;
                         let value = self.handle_indirection(b, value);
                         self.push_instr(b, InstrKind::FloatCast(value, dest_ty), expr).direct()
                     },
                     CastMethod::FloatToInt => {
-                        let value = self.build_expr(b, operand, Context::default(), tp);
+                        let value = self.build_expr(b, operand, Context::default(), tp)?;
                         let value = self.handle_indirection(b, value);
                         self.push_instr(b, InstrKind::FloatToInt(value, dest_ty), expr).direct()
                     },
                     CastMethod::IntToFloat => {
-                        let value = self.build_expr(b, operand, Context::default(), tp);
+                        let value = self.build_expr(b, operand, Context::default(), tp)?;
                         let value = self.handle_indirection(b, value);
                         self.push_instr(b, InstrKind::IntToFloat(value, dest_ty), expr).direct()
                     },
@@ -2910,28 +2895,28 @@ impl Driver {
                     operand,
                     Context::default(),
                     tp,
-                );
+                )?;
                 let value = self.handle_indirection(b, val);
                 self.push_instr(b, InstrKind::Pointer { value, is_mut }, expr).direct()
             },
             Expr::FunctionTy { ref param_tys, has_c_variadic_param, ret_ty } => {
-                let param_tys = param_tys.clone();
-                let param_tys: Vec<_> = param_tys.iter()
-                    .map(|&ty| {
-                        let param_ty = self.build_expr(
-                            b,
-                            ty,
-                            Context::default(),
-                            tp,
-                        );
-                        self.handle_indirection(b, param_ty)
-                    }).collect();
+                let ptys = param_tys.clone();
+                let mut param_tys = Vec::new();
+                for ty in ptys {
+                    let param_ty = self.build_expr(
+                        b,
+                        ty,
+                        Context::default(),
+                        tp,
+                    )?;
+                    param_tys.push(self.handle_indirection(b, param_ty));
+                }
                 let ret_ty = self.build_expr(
                     b,
                     ret_ty,
                     Context::default(),
                     tp,
-                );
+                )?;
                 let ret_ty = self.handle_indirection(b, ret_ty);
 
                 self.push_instr(b, InstrKind::FunctionTy { param_tys, has_c_variadic_param, ret_ty }, expr).direct()
@@ -2946,7 +2931,7 @@ impl Driver {
                         field_ty,
                         Context::default(),
                         tp,
-                    );
+                    )?;
                     let field = self.handle_indirection(b, field);
                     fields.push(field);
                 }
@@ -2962,7 +2947,7 @@ impl Driver {
                         payload_ty,
                         Context::default(),
                         tp,
-                    );
+                    )?;
                     let variant = self.handle_indirection(b, variant);
                     variants.push(variant);
                 }
@@ -2977,7 +2962,7 @@ impl Driver {
                         field.expr,
                         Context::default(),
                         tp,
-                    );
+                    )?;
                     let field = self.handle_indirection(b, field);
                     fields.push(field);
                 }
@@ -3023,7 +3008,7 @@ impl Driver {
 
                 self.end_current_block(b, TerminatorKind::Jump(test_block.into()));
                 b.start_block(test_block);
-                self.build_expr(b, condition, Context::new(0, DataDest::Branch(loop_block, post_block), ControlDest::Continue), tp);
+                self.build_expr(b, condition, Context::new(0, DataDest::Branch(loop_block, post_block), ControlDest::Continue), tp)?;
 
                 b.start_block(loop_block);
                 let loop_state = LoopState {
@@ -3040,7 +3025,7 @@ impl Driver {
                         VOID_VALUE.direct()
                     },
                     // Already handled this above
-                    ControlDest::Jump(_) => return VOID_VALUE.direct(),
+                    ControlDest::Jump(_) => return Some(VOID_VALUE.direct()),
                 }
             },
             Expr::For { loop_id, binding, lower_bound, upper_bound, scope } => {
@@ -3051,11 +3036,11 @@ impl Driver {
                 let binding_name = self.display_item(None, binding).to_string();
                 let binding_location = self.push_instr_with_name(b, InstrKind::Alloca(binding_ty), binding, &binding_name);
                 b.stored_decl_locs.push_at(binding_stored_decl_id, binding_location);
-                let val = self.build_expr(b, lower_bound, Context::new(0, DataDest::Read, ControlDest::Continue), tp);
+                let val = self.build_expr(b, lower_bound, Context::new(0, DataDest::Read, ControlDest::Continue), tp)?;
                 let instr = self.handle_indirection(b, val);
                 let range = self.get_range_with_mir_ctx(binding_location, Some(&b.func)) + self.get_range_with_mir_ctx(instr, Some(&b.func));
                 self.push_instr(b, InstrKind::Store { location: binding_location, value: instr }, range);
-                let upper_bound = self.build_expr(b, upper_bound, Context::default(), tp);
+                let upper_bound = self.build_expr(b, upper_bound, Context::default(), tp)?;
                 let upper_bound = self.handle_indirection(b, upper_bound);
 
                 let test_block = b.func.create_block();
@@ -3086,7 +3071,7 @@ impl Driver {
                         VOID_VALUE.direct()
                     },
                     // Already handled this above
-                    ControlDest::Jump(_) => return VOID_VALUE.direct(),
+                    ControlDest::Jump(_) => return Some(VOID_VALUE.direct()),
                 }
             },
             Expr::Break(loop_id) => {
@@ -3097,7 +3082,7 @@ impl Driver {
                 let unreachable_block = b.func.create_block();
                 b.start_block(unreachable_block);
 
-                return NEVER_VALUE.direct();
+                return Some(NEVER_VALUE.direct());
             },
             Expr::Continue(loop_id) => {
                 let loop_id = loop_id.expect("loop id should be filled in by MIR generation time");
@@ -3110,7 +3095,7 @@ impl Driver {
                 let unreachable_block = b.func.create_block();
                 b.start_block(unreachable_block);
 
-                return NEVER_VALUE.direct();
+                return Some(NEVER_VALUE.direct());
             },
             Expr::Ret { expr, .. } => {
                 return self.build_expr(
@@ -3121,40 +3106,40 @@ impl Driver {
                 );
             },
         };
-        self.handle_context(b, val, ctx)
+        Some(self.handle_context(b, val, ctx))
     }
 
-    fn get_scrutinee_value(&self, b: &mut FunctionBuilder, tp: &dyn TypeProvider, og_scrutinee: ExprId, scrutinee: SwitchScrutineeValueId, pattern_matching_ctx: &IndexVec<SwitchScrutineeValueId, TypedSwitchScrutineeValue>, pattern_matching_ctx_id: PatternMatchingContextId) -> IndirectValue {
+    fn get_scrutinee_value(&self, b: &mut FunctionBuilder, tp: &dyn TypeProvider, og_scrutinee: ExprId, scrutinee: SwitchScrutineeValueId, pattern_matching_ctx: &IndexVec<SwitchScrutineeValueId, TypedSwitchScrutineeValue>, pattern_matching_ctx_id: PatternMatchingContextId) -> Option<IndirectValue> {
         let scrutinee_values = b.pattern_matching_scrutinees.entry(pattern_matching_ctx_id).or_default();
         if let Some(scrutinee) = scrutinee_values.get(&scrutinee) {
-            return *scrutinee;
+            return Some(*scrutinee);
         }
 
         let scrutinee_value = &pattern_matching_ctx[scrutinee];
         let value = match scrutinee_value.kind {
             TypedSwitchScrutineeValueKind::EnumPayload { enum_value, variant_index } => {
-                let val = self.get_scrutinee_value(b, tp, og_scrutinee, enum_value, pattern_matching_ctx, pattern_matching_ctx_id);
+                let val = self.get_scrutinee_value(b, tp, og_scrutinee, enum_value, pattern_matching_ctx, pattern_matching_ctx_id)?;
                 let val = self.handle_indirection(b, val);
                 self.push_instr(b, InstrKind::PayloadAccess { val, variant_index }, og_scrutinee).direct()
             },
             TypedSwitchScrutineeValueKind::OriginalScrutinee => {
-                self.build_expr(b, og_scrutinee, Context::new(0, DataDest::Read, ControlDest::Continue), tp)
+                self.build_expr(b, og_scrutinee, Context::new(0, DataDest::Read, ControlDest::Continue), tp)?
             },
             TypedSwitchScrutineeValueKind::VoidValue => VOID_VALUE.direct(),
         };
         let scrutinee_values = b.pattern_matching_scrutinees.get_mut(&pattern_matching_ctx_id).expect("just inserted entry above");
         scrutinee_values.insert(scrutinee, value);
 
-        value
+        Some(value)
     }
 
-    fn handle_pattern_matching(&self, b: &mut FunctionBuilder, expr: ExprId, ctx: Context, tp: &dyn TypeProvider, og_scrutinee: ExprId, node: &SwitchDecisionNode, pattern_matching_ctx_id: PatternMatchingContextId, pattern_matching_ctx: &IndexVec<SwitchScrutineeValueId, TypedSwitchScrutineeValue>) {
+    fn handle_pattern_matching(&self, b: &mut FunctionBuilder, expr: ExprId, ctx: Context, tp: &dyn TypeProvider, og_scrutinee: ExprId, node: &SwitchDecisionNode, pattern_matching_ctx_id: PatternMatchingContextId, pattern_matching_ctx: &IndexVec<SwitchScrutineeValueId, TypedSwitchScrutineeValue>) -> Option<()> {
         match *node {
             SwitchDecisionNode::Branch { scrutinee: scrutinee_id, ref paths, ref default_path } => {
                 let begin_block = b.current_block;
                 b.start_block(begin_block);
 
-                let scrutinee_val = self.get_scrutinee_value(b, tp, og_scrutinee, scrutinee_id, pattern_matching_ctx, pattern_matching_ctx_id);
+                let scrutinee_val = self.get_scrutinee_value(b, tp, og_scrutinee, scrutinee_id, pattern_matching_ctx, pattern_matching_ctx_id)?;
                 // TODO: support pattern matching of pointers
                 let scrutinee = self.handle_indirection(b, scrutinee_val);
                 let scrutinee_ty = b.func.type_of_val(scrutinee).clone();
@@ -3207,6 +3192,8 @@ impl Driver {
                 self.end_current_block(b, TerminatorKind::Call(CallKind::LegacyIntrinsic { arguments: SmallVec::new(), ty: Type::Never, intr: LegacyIntrinsic::Panic }));
             }
         }
+
+        Some(())
     }
 }
 impl Driver {

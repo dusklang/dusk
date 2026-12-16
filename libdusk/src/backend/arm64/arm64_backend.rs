@@ -28,7 +28,7 @@ impl Backend for Arm64Backend {
         d.build_lir(d.mir.functions[func_index].get().unwrap(), is_main, exe)
     }
 
-    fn generate_func(&self, d: &Driver, func_index: ExeFuncId, func: &crate::lir::Function<Self::Instr>, is_main: bool, exe: &mut dyn Exe) {
+    fn generate_func(&self, func_index: ExeFuncId, func: &crate::lir::Function<Self::Instr>, exe: &mut dyn Exe) {
         let mut code = Arm64Encoder::new();
 
         assert_eq!(func.make_cursor().blocks_iter().count(), 1);

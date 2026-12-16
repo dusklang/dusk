@@ -1635,7 +1635,7 @@ impl Driver {
                 let mut stack = vec![unit.eval_dependees[i]];
                 while let Some(expr) = stack.pop() {
                     let val = self.eval_expr(expr, tp);
-                    tp.insert_eval_result(expr, val.into());
+                    tp.insert_eval_result(expr, val.map_err(|_| ())?);
 
                     if let ast::Expr::DeclRef { explicit_generic_args, .. } = &ef!(expr.ast)
                         && let Some(generic_args) = explicit_generic_args {
@@ -1652,7 +1652,7 @@ impl Driver {
                 while let Some(expr) = stack.pop() {
 
                     let val = self.eval_expr(expr, tp);
-                    tp.insert_eval_result(expr, val.into());
+                    tp.insert_eval_result(expr, val.map_err(|_| ())?);
 
                     if let ast::Expr::DeclRef { explicit_generic_args, .. } = &ef!(expr.ast)
                         && let Some(generic_args) = explicit_generic_args {

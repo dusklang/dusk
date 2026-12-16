@@ -339,7 +339,10 @@ fn get_main_func(driver: &Driver) -> Option<FuncId> {
     let main_sym = driver.ast.known_idents.main;
     driver.mir.functions.iter()
         .position(|func| {
-            let func = func.get().unwrap();
+            let Some(func) = func.get() else {
+                return false;
+            };
+
             match func.name {
                 Some(name) => name == main_sym && *func.ty.return_ty == Type::Void && func.num_parameters() == 0,
                 None => false,

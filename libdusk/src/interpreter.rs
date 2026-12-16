@@ -906,7 +906,7 @@ impl Driver {
         let response = dvm::send_message(MessageKind::Call(Call::Direct(DirectCall { func_ref, arguments, generic_arguments }))).unwrap();
         match response {
             dvm::Response::Direct(result) => result,
-            dvm::Response::CommunicationError => Err(EvalError),
+            dvm::Response::CommunicationError => Err(EvalError::Dvm),
             _ => panic!("incorrect response type"),
         }
     }
@@ -1401,7 +1401,11 @@ impl Driver {
 }
 
 #[derive(Debug)]
-pub struct EvalError;
+pub enum EvalError {
+    MirGeneration,
+    Dvm,
+    Interp,
+}
 
 impl Interpreter<'_> {
     #[display_adapter]
@@ -1905,7 +1909,7 @@ impl Interpreter<'_> {
                             }.unwrap_or_default();
                             self.driver.diag.report_error(panic_message, range, "panic occured here");
                         }
-                        return Err(EvalError);
+                        return Err(EvalError::Interp);
                     },
                     LegacyIntrinsic::Print => {
                         let frame = self.stack.last().unwrap();
@@ -1999,7 +2003,8 @@ impl Interpreter<'_> {
                         let ProgramCounter::Instr(instr) = pc else {
                             panic!("internal compiler error: import instruction in terminator position?");
                         };
-                        let (file, _) = self.driver.lookup_file(instr).unwrap();
+                        let range = self.driver.get_range_with_mir_ctx(instr, Some(func));
+                        let (file, _) = self.driver.lookup_file(range).unwrap();
                         let base_path = self.driver.src_map.files[file].location.as_path();
                         let path = base_path
                             .map(|base| base.parent().unwrap().join(path))
