@@ -4,7 +4,7 @@ use arbitrary_int::{i21, u2, u12, u19};
 use libc::{pthread_jit_write_protect_np, c_void, size_t};
 
 use crate::backend::{CodeBlob, Indirection};
-use crate::linker::exe::{Fixup, FixupLocationId};
+use crate::linker::exe::{Fixup, FixupTargetId};
 use crate::lir::arm64::{Arm64Reg, BranchOffset26, DataSize, IntWidth, MemoryOffset12, PairAccessOffsetImmediate};
 use crate::lir::func::{DefOperand, PhysicalRegister, RegisterClass, UseOperand};
 use crate::util::narrow;
@@ -520,10 +520,10 @@ impl Arm64Encoder {
         offset
     }
 
-    pub fn load_fixed_up_address(&mut self, dest: Reg, id: FixupLocationId) {
+    pub fn load_fixed_up_address(&mut self, dest: Reg, target: FixupTargetId) {
         let fixup = Fixup {
             offset: self.allocate_instructions(2),
-            id,
+            target,
         };
         let fixup = Arm64Fixup {
             fixup,
@@ -551,9 +551,9 @@ impl CodeBlob for Arm64Encoder {
         self.data.len()
     }
 
-    fn perform_fixups_impl<'a>(&'a mut self, code_addr: usize, mut get_fixup_addr: Box<dyn FnMut(FixupLocationId) -> (usize, Indirection) + 'a>) -> &'a [u8] {
+    fn perform_fixups_impl<'a>(&'a mut self, code_addr: usize, mut get_fixup_addr: Box<dyn FnMut(FixupTargetId) -> (usize, Indirection) + 'a>) -> &'a [u8] {
         for fixup in &self.fixups {
-            let (fixup_addr, indirection) = get_fixup_addr(fixup.id);
+            let (fixup_addr, indirection) = get_fixup_addr(fixup.target);
             let code_addr = code_addr + fixup.offset;
 
             let page_mask = 0x0FFF;

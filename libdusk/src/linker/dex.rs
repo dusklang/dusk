@@ -558,15 +558,15 @@ impl Exe for DexExe {
         todo!()
     }
 
-    fn use_imported_symbol(&mut self, _symbol: ImportedSymbolId) -> FixupLocationId {
+    fn use_imported_symbol(&mut self, _symbol: ImportedSymbolId) -> FixupTargetId {
         todo!()
     }
 
-    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupLocationId {
+    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupTargetId {
         todo!()
     }
 
-    fn use_cstring(&mut self, _string: &CStr) -> FixupLocationId {
+    fn use_cstring(&mut self, _string: &CStr) -> FixupTargetId {
         todo!()
     }
 

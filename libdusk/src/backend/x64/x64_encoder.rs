@@ -3,7 +3,7 @@
 use std::fmt::Display;
 
 use crate::backend::{CodeBlob, Indirection};
-use crate::linker::exe::{FixupLocationId, Fixup};
+use crate::linker::exe::{FixupTargetId, Fixup};
 use crate::into_bytes::*;
 
 trait Register {
@@ -175,7 +175,7 @@ pub enum MemoryLoc64 {
     BasePlusOffset { base: Reg64, offset: i32 },
     #[allow(unused)]
     RipRelative { offset: i32 },
-    RipRelativeFixup { id: FixupLocationId },
+    RipRelativeFixup { target: FixupTargetId },
 }
 
 impl Display for MemoryLoc64 {
@@ -183,7 +183,7 @@ impl Display for MemoryLoc64 {
         let (base, offset) = match *self {
             MemoryLoc64::BasePlusOffset { base, offset } => (base.to_string(), offset.to_string()),
             MemoryLoc64::RipRelative { offset } => ("rip".to_string(), offset.to_string()),
-            MemoryLoc64::RipRelativeFixup { id } => ("rip".to_string(), format!("fixup{}", id.index())),
+            MemoryLoc64::RipRelativeFixup { target } => ("rip".to_string(), format!("fixup{}", target.index())),
         };
 
         write!(f, "[{}", base)?;
@@ -338,15 +338,12 @@ impl X64Encoder {
                 self.push(build_modrm(0b00, reg.main_bits(), 0b101));
                 self.push_any(offset);
             },
-            MemoryLoc64::RipRelativeFixup { id } => {
+            MemoryLoc64::RipRelativeFixup { target } => {
                 // This is the special IP-relative addressing mode referred to above.
                 self.push(build_modrm(0b00, reg.main_bits(), 0b101));
                 let offset = self.data.len();
                 self.push_any(0i32);
-                let fixup = Fixup {
-                    offset,
-                    id,
-                };
+                let fixup = Fixup { offset, target };
                 self.fixups.push(fixup);
             },
         }
@@ -465,11 +462,11 @@ impl X64Encoder {
         self.push(build_modrm(0b11, 0b010, func.main_bits()));
     }
 
-    pub fn call(&mut self, rip_offset: FixupLocationId) {
+    pub fn call(&mut self, rip_offset: FixupTargetId) {
         self.data.extend([0xff, 0x15]);
         let fixup = Fixup {
             offset: self.data.len(),
-            id: rip_offset,
+            target: rip_offset,
         };
         self.fixups.push(fixup);
         self.data.extend(std::iter::repeat_n(0, 4));
@@ -508,9 +505,9 @@ impl From<Reg64> for MemoryLoc64 {
     fn from(base: Reg64) -> Self { Self::BasePlusOffset { base, offset: 0 } }
 }
 
-impl From<FixupLocationId> for MemoryLoc64 {
-    fn from(id: FixupLocationId) -> Self {
-        MemoryLoc64::RipRelativeFixup { id }
+impl From<FixupTargetId> for MemoryLoc64 {
+    fn from(target: FixupTargetId) -> Self {
+        MemoryLoc64::RipRelativeFixup { target }
     }
 }
 
@@ -519,9 +516,9 @@ impl CodeBlob for X64Encoder {
         self.data.len()
     }
 
-    fn perform_fixups_impl<'a>(&'a mut self, code_addr: usize, mut get_fixup_addr: Box<dyn FnMut(FixupLocationId) -> (usize, Indirection) + 'a>) -> &'a [u8] {
+    fn perform_fixups_impl<'a>(&'a mut self, code_addr: usize, mut get_fixup_addr: Box<dyn FnMut(FixupTargetId) -> (usize, Indirection) + 'a>) -> &'a [u8] {
         for fixup in &self.fixups {
-            let (fixup_addr, _indirection) = get_fixup_addr(fixup.id);
+            let (fixup_addr, _indirection) = get_fixup_addr(fixup.target);
             let code_addr = code_addr + fixup.offset;
             let next_instr_addr = code_addr + 4;
             let rip_offset = (fixup_addr as isize - next_instr_addr as isize) as i32;

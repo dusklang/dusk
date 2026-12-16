@@ -4,12 +4,12 @@ use crate::{backend::{CodeBlob, CodeBlobExt, Indirection}, index_vec::IndexVec, 
 
 define_index_type!(pub struct DynLibId = u32;);
 define_index_type!(pub struct ImportedSymbolId = u32;);
-define_index_type!(pub struct FixupLocationId = u32;);
+define_index_type!(pub struct FixupTargetId = u32;);
 define_index_type!(pub struct ExeFuncId = u32;);
 
 pub struct Fixup {
     pub offset: usize,
-    pub id: FixupLocationId,
+    pub target: FixupTargetId,
 }
 
 #[derive(Default)]
@@ -67,7 +67,7 @@ impl ExeCode {
         layout
     }
 
-    pub fn perform_fixups(&mut self, layout: &ExeCodeLayout, code_addr: usize, mut get_fixup_addr: impl FnMut(FixupLocationId) -> (usize, Indirection)) -> Vec<u8> {
+    pub fn perform_fixups(&mut self, layout: &ExeCodeLayout, code_addr: usize, mut get_fixup_addr: impl FnMut(FixupTargetId) -> (usize, Indirection)) -> Vec<u8> {
         let mut code = Vec::new();
         for (blob, &offset) in self.func_blobs.iter_mut().zip(&layout.func_offsets) {
             let blob = blob.as_deref_mut().expect("All functions must have code blocks before performing fixups");
@@ -86,12 +86,12 @@ pub trait Exe {
 
     fn import_symbol(&mut self, dyn_lib: DynLibId, name: String) -> ImportedSymbolId;
 
-    fn use_imported_symbol(&mut self, symbol: ImportedSymbolId) -> FixupLocationId;
+    fn use_imported_symbol(&mut self, symbol: ImportedSymbolId) -> FixupTargetId;
 
-    fn use_dusk_func(&mut self, func: ExeFuncId) -> FixupLocationId;
+    fn use_dusk_func(&mut self, func: ExeFuncId) -> FixupTargetId;
 
     // TODO: as a performance optimization, perhaps we should have separate methods to intern and use C strings?
-    fn use_cstring(&mut self, string: &CStr) -> FixupLocationId;
+    fn use_cstring(&mut self, string: &CStr) -> FixupTargetId;
 
     fn register_func(&mut self, func: mir::FuncId) -> ExeFuncId;
 
@@ -107,6 +107,6 @@ pub trait Exe {
 /// In practice, this is synonymous with Mach-O.
 pub trait ObjCExe: Exe {
     fn import_framework(&mut self, name: &str) -> DynLibId;
-    fn use_constant_nsstring(&mut self, string: &CStr) -> FixupLocationId;
-    fn use_objc_selector(&mut self, name: &CStr) -> FixupLocationId;
+    fn use_constant_nsstring(&mut self, string: &CStr) -> FixupTargetId;
+    fn use_objc_selector(&mut self, name: &CStr) -> FixupTargetId;
 }

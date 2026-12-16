@@ -1526,7 +1526,7 @@ struct MachOExe {
     imported_symbols: IndexVec<ImportedSymbolId, MachOImportedSymbol>,
     imported_symbol_map: HashMap<MachOImportedSymbol, ImportedSymbolId>,
 
-    fixup_locations: IndexVec<FixupLocationId, MachOFixupLocation>,
+    fixup_locations: IndexVec<FixupTargetId, MachOFixupLocation>,
 
     cstrings: Vec<u8>,
     cstring_map: HashMap<CString, usize>,
@@ -1614,16 +1614,16 @@ impl Exe for MachOExe {
         })
     }
 
-    fn use_imported_symbol(&mut self, symbol: ImportedSymbolId) -> FixupLocationId {
+    fn use_imported_symbol(&mut self, symbol: ImportedSymbolId) -> FixupTargetId {
         let got_entry = self.add_got_entry(symbol);
         self.fixup_locations.push(MachOFixupLocation::GotEntry(got_entry))
     }
 
-    fn use_dusk_func(&mut self, func: ExeFuncId) -> FixupLocationId {
+    fn use_dusk_func(&mut self, func: ExeFuncId) -> FixupTargetId {
         self.fixup_locations.push(MachOFixupLocation::DuskFunc(func))
     }
 
-    fn use_cstring(&mut self, string: &CStr) -> FixupLocationId {
+    fn use_cstring(&mut self, string: &CStr) -> FixupTargetId {
         let offset = self.intern_cstring(string);
         self.fixup_locations.push(MachOFixupLocation::CStringSectionOffset(offset))
     }
@@ -1646,7 +1646,7 @@ impl ObjCExe for MachOExe {
         self.import_dynamic_library_impl(format!("System/Library/Frameworks/{}.framework/{}", name, name))
     }
 
-    fn use_constant_nsstring(&mut self, string: &CStr) -> FixupLocationId {
+    fn use_constant_nsstring(&mut self, string: &CStr) -> FixupTargetId {
         if self.cf_constant_string_class_reference_import.is_none() {
             let foundation = self.import_framework("Foundation");
             let sym = self.import_symbol(foundation, "___CFConstantStringClassReference".to_string());
@@ -1664,7 +1664,7 @@ impl ObjCExe for MachOExe {
         self.fixup_locations.push(MachOFixupLocation::ConstantNSStringId(id))
     }
 
-    fn use_objc_selector(&mut self, name: &CStr) -> FixupLocationId {
+    fn use_objc_selector(&mut self, name: &CStr) -> FixupTargetId {
         let offset = self.intern_objc_method_name(name);
         let id = *self.objc_selector_map.entry(offset).or_insert_with(|| {
             let selector = ObjcSelector {

@@ -1111,7 +1111,7 @@ impl Driver {
         }
 
         if self.output_lir {
-            println!("{}", self.display_lir_function(&b.func));
+            println!("{}\n", self.display_lir_function(&b.func));
         }
     }
 

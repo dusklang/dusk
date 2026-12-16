@@ -100,6 +100,26 @@ struct WindowsAbi<'exe> {
     exe: &'exe mut dyn Exe,
 }
 
+impl<'exe> WindowsAbi<'exe> {
+    fn new(_d: &Driver, _func: &crate::lir::Function<<WindowsAbi as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
+        let kernel32 = exe.import_dynamic_library("KERNEL32.dll");
+        let get_std_handle = exe.import_symbol(kernel32, "GetStdHandle".to_string());
+        let write_console = exe.import_symbol(kernel32, "WriteConsoleA".to_string());
+        let exit_process = exe.import_symbol(kernel32, "ExitProcess".to_string());
+        let lstrlen = exe.import_symbol(kernel32, "lstrlenA".to_string());
+        Self {
+            kernel32,
+            get_std_handle,
+            write_console,
+            exit_process,
+            lstrlen,
+            is_main,
+            frame_size: 16,
+            exe,
+        }
+    }
+}
+
 impl<'exe> PlatformAbi for WindowsAbi<'exe> {
     type Instr = Arm64Instr;
 
@@ -122,26 +142,6 @@ impl<'exe> PlatformAbi for WindowsAbi<'exe> {
         // TODO: use bl with an immediate PC offset when possible
         code.load_fixed_up_address(Reg::R9, fixup);
         code.blr(Reg::R9);
-    }
-}
-
-impl<'exe> WindowsAbi<'exe> {
-    fn new(_d: &Driver, _func: &crate::lir::Function<<WindowsAbi as PlatformAbi>::Instr>, is_main: bool, exe: &'exe mut dyn Exe) -> Self {
-        let kernel32 = exe.import_dynamic_library("KERNEL32.dll");
-        let get_std_handle = exe.import_symbol(kernel32, "GetStdHandle".to_string());
-        let write_console = exe.import_symbol(kernel32, "WriteConsoleA".to_string());
-        let exit_process = exe.import_symbol(kernel32, "ExitProcess".to_string());
-        let lstrlen = exe.import_symbol(kernel32, "lstrlenA".to_string());
-        Self {
-            kernel32,
-            get_std_handle,
-            write_console,
-            exit_process,
-            lstrlen,
-            is_main,
-            frame_size: 16,
-            exe,
-        }
     }
 }
 

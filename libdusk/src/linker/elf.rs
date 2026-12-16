@@ -11,7 +11,7 @@ use crate::driver::Driver;
 use crate::mir::FuncId;
 use crate::linker::Linker;
 use crate::backend::{AnyBackend, CodeBlob, Indirection};
-use crate::linker::exe::{DynLibId, Exe, ExeCode, ExeFuncId, FixupLocationId, ImportedSymbolId};
+use crate::linker::exe::{DynLibId, Exe, ExeCode, ExeFuncId, FixupTargetId, ImportedSymbolId};
 use crate::linker::byte_swap::{Buffer, Ref};
 use crate::target::Arch;
 
@@ -400,7 +400,7 @@ struct ElfExe {
     cstrings: Vec<u8>,
     cstring_map: HashMap<CString, usize>,
 
-    fixup_locations: IndexVec<FixupLocationId, ElfFixupLocation>,
+    fixup_locations: IndexVec<FixupTargetId, ElfFixupLocation>,
 
     code: ExeCode,
 }
@@ -430,19 +430,19 @@ impl Exe for ElfExe {
         // })
     }
 
-    fn use_imported_symbol(&mut self, _symbol: ImportedSymbolId) -> FixupLocationId {
+    fn use_imported_symbol(&mut self, _symbol: ImportedSymbolId) -> FixupTargetId {
         todo!("symbol import usage")
         // let got_entry = self.add_got_entry(symbol);
         // self.fixup_locations.push(MachOFixupLocation::GotEntry(got_entry))
     }
 
-    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupLocationId {
+    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupTargetId {
         todo!("Dusk function usage")
         // let got_entry = self.add_got_entry(symbol);
         // self.fixup_locations.push(MachOFixupLocation::GotEntry(got_entry))
     }
 
-    fn use_cstring(&mut self, string: &CStr) -> FixupLocationId {
+    fn use_cstring(&mut self, string: &CStr) -> FixupTargetId {
         let offset = self.intern_cstring(string);
         self.fixup_locations.push(ElfFixupLocation::CStringSectionOffset(offset))
     }

@@ -604,7 +604,7 @@ struct PEExe {
     procs: IndexVec<ImportedSymbolId, DllProcHandle>,
     proc_map: HashMap<(DynLibId, String), ImportedSymbolId>,
 
-    fixup_locations: IndexVec<FixupLocationId, PEFixupLocation>,
+    fixup_locations: IndexVec<FixupTargetId, PEFixupLocation>,
 
     cstrings: Vec<u8>,
     cstring_map: HashMap<CString, usize>,
@@ -652,15 +652,15 @@ impl Exe for PEExe {
         })
     }
 
-    fn use_imported_symbol(&mut self, symbol: ImportedSymbolId) -> FixupLocationId {
+    fn use_imported_symbol(&mut self, symbol: ImportedSymbolId) -> FixupTargetId {
         self.fixup_locations.push(PEFixupLocation::ImportedProc(symbol))
     }
 
-    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupLocationId {
+    fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupTargetId {
         todo!("Dusk function usage")
     }
 
-    fn use_cstring(&mut self, string: &CStr) -> FixupLocationId {
+    fn use_cstring(&mut self, string: &CStr) -> FixupTargetId {
         let offset = self.intern_cstring(string);
         self.fixup_locations.push(PEFixupLocation::RDataSectionOffset(offset))
     }
