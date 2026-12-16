@@ -1033,12 +1033,12 @@ impl Linker for MachOLinker {
 
         let cstring_section_offset = cstring_section.map(|section| self.get_section_offset(section));
         let final_code = exe.code.perform_fixups(&exe_code_layout, text_section_offset, |fixup| {
-            match exe.fixup_locations[fixup] {
-                MachOFixupLocation::GotEntry(got_entry_id) => (got_begin + got_entry_id.index() * 8, Indirection::Direct),
-                MachOFixupLocation::ObjcSelectorId(id) => (objc_selrefs_begin + id.index() * 8, Indirection::Direct),
-                MachOFixupLocation::ConstantNSStringId(id) => (cfstrings_begin + id.index() * 32, Indirection::Indirect),
-                MachOFixupLocation::CStringSectionOffset(offset) => (cstring_section_offset.unwrap() + offset, Indirection::Indirect),
-                MachOFixupLocation::DuskFunc(func) => (text_section_offset + exe_code_layout.func_offset(func), Indirection::Indirect),
+            match exe.fixup_targets[fixup] {
+                MachOFixupTarget::GotEntry(got_entry_id) => (got_begin + got_entry_id.index() * 8, Indirection::Direct),
+                MachOFixupTarget::ObjcSelectorId(id) => (objc_selrefs_begin + id.index() * 8, Indirection::Direct),
+                MachOFixupTarget::ConstantNSStringId(id) => (cfstrings_begin + id.index() * 32, Indirection::Indirect),
+                MachOFixupTarget::CStringSectionOffset(offset) => (cstring_section_offset.unwrap() + offset, Indirection::Indirect),
+                MachOFixupTarget::DuskFunc(func) => (text_section_offset + exe_code_layout.func_offset(func), Indirection::Indirect),
             }
         });
 
@@ -1504,7 +1504,7 @@ enum ConstantNSStringLocation {
     //UStringSectionOffset(usize),
 }
 
-enum MachOFixupLocation {
+enum MachOFixupTarget {
     GotEntry(GotEntryId),
     ObjcSelectorId(ObjcSelectorId),
     CStringSectionOffset(usize),
@@ -1526,7 +1526,7 @@ struct MachOExe {
     imported_symbols: IndexVec<ImportedSymbolId, MachOImportedSymbol>,
     imported_symbol_map: HashMap<MachOImportedSymbol, ImportedSymbolId>,
 
-    fixup_locations: IndexVec<FixupTargetId, MachOFixupLocation>,
+    fixup_targets: IndexVec<FixupTargetId, MachOFixupTarget>,
 
     cstrings: Vec<u8>,
     cstring_map: HashMap<CString, usize>,
@@ -1616,16 +1616,16 @@ impl Exe for MachOExe {
 
     fn use_imported_symbol(&mut self, symbol: ImportedSymbolId) -> FixupTargetId {
         let got_entry = self.add_got_entry(symbol);
-        self.fixup_locations.push(MachOFixupLocation::GotEntry(got_entry))
+        self.fixup_targets.push(MachOFixupTarget::GotEntry(got_entry))
     }
 
     fn use_dusk_func(&mut self, func: ExeFuncId) -> FixupTargetId {
-        self.fixup_locations.push(MachOFixupLocation::DuskFunc(func))
+        self.fixup_targets.push(MachOFixupTarget::DuskFunc(func))
     }
 
     fn use_cstring(&mut self, string: &CStr) -> FixupTargetId {
         let offset = self.intern_cstring(string);
-        self.fixup_locations.push(MachOFixupLocation::CStringSectionOffset(offset))
+        self.fixup_targets.push(MachOFixupTarget::CStringSectionOffset(offset))
     }
 
     fn register_func(&mut self, func: FuncId) -> ExeFuncId {
@@ -1661,7 +1661,7 @@ impl ObjCExe for MachOExe {
             };
             self.constant_nsstrings.push(str)
         });
-        self.fixup_locations.push(MachOFixupLocation::ConstantNSStringId(id))
+        self.fixup_targets.push(MachOFixupTarget::ConstantNSStringId(id))
     }
 
     fn use_objc_selector(&mut self, name: &CStr) -> FixupTargetId {
@@ -1672,6 +1672,6 @@ impl ObjCExe for MachOExe {
             };
             self.objc_selectors.push(selector)
         });
-        self.fixup_locations.push(MachOFixupLocation::ObjcSelectorId(id))
+        self.fixup_targets.push(MachOFixupTarget::ObjcSelectorId(id))
     }
 }

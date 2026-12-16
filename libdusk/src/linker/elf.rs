@@ -391,7 +391,7 @@ impl ElfLinker {
     }
 }
 
-enum ElfFixupLocation {
+enum ElfFixupTarget {
     CStringSectionOffset(usize),
 }
 
@@ -400,7 +400,7 @@ struct ElfExe {
     cstrings: Vec<u8>,
     cstring_map: HashMap<CString, usize>,
 
-    fixup_locations: IndexVec<FixupTargetId, ElfFixupLocation>,
+    fixup_targets: IndexVec<FixupTargetId, ElfFixupTarget>,
 
     code: ExeCode,
 }
@@ -433,18 +433,18 @@ impl Exe for ElfExe {
     fn use_imported_symbol(&mut self, _symbol: ImportedSymbolId) -> FixupTargetId {
         todo!("symbol import usage")
         // let got_entry = self.add_got_entry(symbol);
-        // self.fixup_locations.push(MachOFixupLocation::GotEntry(got_entry))
+        // self.fixup_targets.push(MachOFixupLocation::GotEntry(got_entry))
     }
 
     fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupTargetId {
         todo!("Dusk function usage")
         // let got_entry = self.add_got_entry(symbol);
-        // self.fixup_locations.push(MachOFixupLocation::GotEntry(got_entry))
+        // self.fixup_targets.push(MachOFixupLocation::GotEntry(got_entry))
     }
 
     fn use_cstring(&mut self, string: &CStr) -> FixupTargetId {
         let offset = self.intern_cstring(string);
-        self.fixup_locations.push(ElfFixupLocation::CStringSectionOffset(offset))
+        self.fixup_targets.push(ElfFixupTarget::CStringSectionOffset(offset))
     }
 
     fn register_func(&mut self, func: FuncId) -> ExeFuncId {
@@ -968,8 +968,8 @@ impl Linker for ElfLinker {
         });
 
         let code = exe.code.perform_fixups(&exe_code_layout, text_section_pos as usize, |fixup| {
-            match exe.fixup_locations[fixup] {
-                ElfFixupLocation::CStringSectionOffset(offset) => (rodata_section_pos.unwrap() as usize + offset, Indirection::Indirect),
+            match exe.fixup_targets[fixup] {
+                ElfFixupTarget::CStringSectionOffset(offset) => (rodata_section_pos.unwrap() as usize + offset, Indirection::Indirect),
             }
         });
 

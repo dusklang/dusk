@@ -110,7 +110,17 @@ pub enum Arm64Instr {
     PseudoParams(Vec<ParamOperand>),
     PseudoRet(Vec<RetOperand>),
 
-    PseudoCall(ExeFuncId, Vec<CallArgumentOperand>, Vec<CallReturnValueOperand>),
+    PseudoDuskCall {
+        callee: ExeFuncId,
+        arg_operands: Vec<CallArgumentOperand>,
+        ret_value_operands: Vec<CallReturnValueOperand>,
+    },
+
+    PseudoSysCall {
+        immediate: u16,
+        arg_operands: Vec<CallArgumentOperand>,
+        ret_value_operands: Vec<CallReturnValueOperand>,
+    },
 
     PseudoMovImmediate64 {
         dest: DefOperand,
@@ -220,7 +230,9 @@ impl LirInstr for Arm64Instr {
             Arm64Instr::PseudoRet(operands) => for operand in operands {
                 registrar.add_fixed_use(&mut operand.src, operand.dest);
             },
-            Arm64Instr::PseudoCall(_, arg_operands, ret_value_operands) => {
+            Arm64Instr::PseudoDuskCall { arg_operands, ret_value_operands, .. }
+                | Arm64Instr::PseudoSysCall { arg_operands, ret_value_operands, .. } =>
+            {
                 for operand in arg_operands {
                     registrar.add_fixed_use(&mut operand.src, operand.dest);
                 }
@@ -896,14 +908,14 @@ impl Driver {
                                     }
                                 }
 
-                                let mut return_value_operands = Vec::new();
+                                let mut ret_value_operands = Vec::new();
                                 let ret_value = match lowering.signature.ret_value.len() {
                                     0 => Value::Nothing,
                                     1 => match lowering.signature.ret_value[0] {
                                         RetValueLowering::Register(src) => {
                                             let dest = b.func.make_def_operand(src.class);
                                             let reg = dest.reg().as_virtual().unwrap();
-                                            return_value_operands.push(CallReturnValueOperand { src, dest });
+                                            ret_value_operands.push(CallReturnValueOperand { src, dest });
                                             Value::VirtualRegister(reg)
                                         },
                                         ref l => todo!("{:?}", l),
@@ -914,7 +926,7 @@ impl Driver {
 
                                 b.value_map.insert(instr.value, ret_value);
 
-                                b.func.push_instr(block_id, Arm64Instr::PseudoCall(exe_func, arg_operands, return_value_operands));
+                                b.func.push_instr(block_id, Arm64Instr::PseudoDuskCall { callee: exe_func, arg_operands, ret_value_operands });
                             },
                             ref call => todo!("{:?}", call),
                         }
@@ -1239,6 +1251,49 @@ impl Driver {
     }
 
     #[display_adapter]
+    pub fn display_arm64_lir_call_arg_and_ret_value_operands(&self, func: &Function<Arm64Instr>, arg_operands: &[CallArgumentOperand], ret_value_operands: &[CallReturnValueOperand], f: &mut Formatter) {
+        if !arg_operands.is_empty() {
+            write!(f, "args: ")?;
+            if arg_operands.len() == 1 {
+                write!(f, "{}", self.display_arm64_lir_call_arg_operand(func, &arg_operands[0], RegisterWidth::W64))?;
+            } else {
+                write!(f, " {{ ")?;
+                let mut first = true;
+                for arg_operand in arg_operands {
+                    if !first {
+                        write!(f, ", ")?;
+                    } else {
+                        first = false;
+                    }
+
+                    write!(f, "{}", self.display_arm64_lir_call_arg_operand(func, arg_operand, RegisterWidth::W64))?;
+                }
+                write!(f, " }}")?;
+            }
+            if !ret_value_operands.is_empty() {
+                write!(f, ", ")?;
+            }
+        }
+
+        if !ret_value_operands.is_empty() {
+            write!(f, "result: {{ ")?;
+            let mut first = true;
+            for operand in ret_value_operands {
+                if !first {
+                    write!(f, ", ")?;
+                } else {
+                    first = false;
+                }
+
+                write!(f, "{}", self.display_arm64_lir_call_ret_value_operand(func, operand, RegisterWidth::W64))?;
+            }
+            write!(f, " }}")?;
+        }
+
+        Ok(())
+    }
+
+    #[display_adapter]
     pub fn display_arm64_lir_instr(&self, func: &Function<Arm64Instr>, instr_id: InstrId, f: &mut Formatter) {
         match func.instrs[instr_id] {
             Arm64Instr::PseudoParams(ref params) => {
@@ -1277,48 +1332,11 @@ impl Driver {
                     write!(f, " }}")?;
                 }
             },
-            Arm64Instr::PseudoCall(callee, ref arg_operands, ref ret_value_operands) => {
-                write!(f, "@call {:?}(", callee)?;
-
-                if !arg_operands.is_empty() {
-                    write!(f, "args: ")?;
-                    if arg_operands.len() == 1 {
-                        write!(f, "{}", self.display_arm64_lir_call_arg_operand(func, &arg_operands[0], RegisterWidth::W64))?;
-                    } else {
-                        write!(f, " {{ ")?;
-                        let mut first = true;
-                        for arg_operand in arg_operands {
-                            if !first {
-                                write!(f, ", ")?;
-                            } else {
-                                first = false;
-                            }
-
-                            write!(f, "{}", self.display_arm64_lir_call_arg_operand(func, arg_operand, RegisterWidth::W64))?;
-                        }
-                        write!(f, " }}")?;
-                    }
-                    if !ret_value_operands.is_empty() {
-                        write!(f, ", ")?;
-                    }
-                }
-
-                if !ret_value_operands.is_empty() {
-                    write!(f, "result: {{ ")?;
-                    let mut first = true;
-                    for operand in ret_value_operands {
-                        if !first {
-                            write!(f, ", ")?;
-                        } else {
-                            first = false;
-                        }
-
-                        write!(f, "{}", self.display_arm64_lir_call_ret_value_operand(func, operand, RegisterWidth::W64))?;
-                    }
-                    write!(f, " }}")?;
-                }
-
-                write!(f, ")")?;
+            Arm64Instr::PseudoDuskCall { callee, ref arg_operands, ref ret_value_operands } => {
+                write!(f, "@call {:?}({})", callee, self.display_arm64_lir_call_arg_and_ret_value_operands(func, arg_operands, ret_value_operands))?;
+            },
+            Arm64Instr::PseudoSysCall { immediate, ref arg_operands, ref ret_value_operands } => {
+                write!(f, "@svc #{} ({})", immediate, self.display_arm64_lir_call_arg_and_ret_value_operands(func, arg_operands, ret_value_operands))?;
             },
             Arm64Instr::PseudoMovImmediate32 { ref dest, immediate } => write!(f, "@mov32 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W32), immediate)?,
             Arm64Instr::PseudoMovImmediate64 { ref dest, immediate } => write!(f, "@mov64 {}, #{}", self.display_arm64_lir_register(func, dest.reg(), IntWidth::W64), immediate)?,

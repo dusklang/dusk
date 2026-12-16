@@ -421,14 +421,14 @@ impl Linker for PELinker {
         );
 
         let code = exe.code.perform_fixups(&exe_code_layout, text_section.rva, |fixup| {
-            match exe.fixup_locations[fixup] {
-                PEFixupLocation::ImportedProc(proc) => {
+            match exe.fixup_targets[fixup] {
+                PEFixupTarget::ImportedProc(proc) => {
                     let proc = &exe.procs[proc];
                     let dll = proc.dll;
                     let index = proc.proc_index;
                     (dll_import_info[dll].address_entries[index].rva, Indirection::Direct)
                 },
-                PEFixupLocation::RDataSectionOffset(offset) => {
+                PEFixupTarget::RDataSectionOffset(offset) => {
                     (rdata_section.rva + offset, Indirection::Indirect)
                 },
             }
@@ -591,7 +591,7 @@ struct DllProcHandle {
     name: String,
 }
 
-enum PEFixupLocation {
+enum PEFixupTarget {
     ImportedProc(ImportedSymbolId),
     RDataSectionOffset(usize),
 }
@@ -604,7 +604,7 @@ struct PEExe {
     procs: IndexVec<ImportedSymbolId, DllProcHandle>,
     proc_map: HashMap<(DynLibId, String), ImportedSymbolId>,
 
-    fixup_locations: IndexVec<FixupTargetId, PEFixupLocation>,
+    fixup_targets: IndexVec<FixupTargetId, PEFixupTarget>,
 
     cstrings: Vec<u8>,
     cstring_map: HashMap<CString, usize>,
@@ -653,7 +653,7 @@ impl Exe for PEExe {
     }
 
     fn use_imported_symbol(&mut self, symbol: ImportedSymbolId) -> FixupTargetId {
-        self.fixup_locations.push(PEFixupLocation::ImportedProc(symbol))
+        self.fixup_targets.push(PEFixupTarget::ImportedProc(symbol))
     }
 
     fn use_dusk_func(&mut self, _func: ExeFuncId) -> FixupTargetId {
@@ -662,7 +662,7 @@ impl Exe for PEExe {
 
     fn use_cstring(&mut self, string: &CStr) -> FixupTargetId {
         let offset = self.intern_cstring(string);
-        self.fixup_locations.push(PEFixupLocation::RDataSectionOffset(offset))
+        self.fixup_targets.push(PEFixupTarget::RDataSectionOffset(offset))
     }
 
     fn register_func(&mut self, func: FuncId) -> ExeFuncId {

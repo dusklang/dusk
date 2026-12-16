@@ -216,8 +216,11 @@ impl Backend for Arm64Backend {
         while let Some(instr) = cursor.next_instr() {
             match func.instrs[instr] {
                 Arm64Instr::PseudoRet(ref operands) => abi.generate_epilogue(d, func, operands, &mut code),
-                Arm64Instr::PseudoCall(callee_func, _, _) => {
-                    abi.generate_call(callee_func, &mut code);
+                Arm64Instr::PseudoDuskCall { callee, .. } => {
+                    abi.generate_call(callee, &mut code);
+                },
+                Arm64Instr::PseudoSysCall { immediate, .. } => {
+                    code.svc(immediate);
                 },
                 Arm64Instr::Mov { width, src, ref dest } => {
                     let src: RegOrSp = src.try_into().unwrap();
