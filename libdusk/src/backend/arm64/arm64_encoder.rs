@@ -481,11 +481,11 @@ impl Arm64Encoder {
         self.push(instr);
     }
 
-    pub fn blr(&mut self, addr: Reg) {
+    pub fn blr(&mut self, addr: impl Into<Reg>) {
         let mut instr = InstrEncoder::new();
 
         instr.push_value_of_size(0x358FC0, 22);
-        instr.push_reg(addr);
+        instr.push_reg(addr.into());
         instr.push_value_of_size(0, 5);
 
         self.push(instr);

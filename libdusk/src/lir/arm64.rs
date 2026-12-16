@@ -611,6 +611,32 @@ impl PlatformAbi {
 
         cursor.remove_instr();
     }
+
+    fn generate_stack_load(self, cursor: &mut CursorMut<Arm64Instr>, layout: &StackLayout, size: DataSize, is_signed: bool, dest: DefOperand, location: StackLocation) {
+        let sp_offset = match location {
+            StackLocation::FrameSlot { slot, offset } => layout.frame_size - layout.slot_offsets[slot] + usize::from(offset),
+            StackLocation::ParamSlot { offset } => layout.frame_size + 16 + usize::from(offset),
+        };
+        let offset = MemoryOffset12::new(size, sp_offset.try_into().unwrap());
+
+        if is_signed {
+            cursor.insert_instr_before_cur(Arm64Instr::Ldr { dest: dest.clone(), location: UseOperand::new(Arm64Reg::SP), offset });
+        } else {
+            cursor.insert_instr_before_cur(Arm64Instr::Ldrs { dest_width: IntWidth::W64, dest: dest.clone(), location: UseOperand::new(Arm64Reg::SP), offset });
+        }
+
+        cursor.remove_instr();
+    }
+
+    fn generate_stack_store(self, cursor: &mut CursorMut<Arm64Instr>, layout: &StackLayout, size: DataSize, src: UseOperand, location: StackLocation) {
+        let sp_offset = match location {
+            StackLocation::FrameSlot { slot, offset } => layout.frame_size - layout.slot_offsets[slot] + usize::from(offset),
+            StackLocation::ParamSlot { offset } => layout.frame_size + 16 + usize::from(offset),
+        };
+        let offset = MemoryOffset12::new(size, sp_offset.try_into().unwrap());
+        cursor.insert_instr_before_cur(Arm64Instr::Str { src, location: UseOperand::new(Arm64Reg::SP), offset });
+        cursor.remove_instr();
+    }
 }
 
 pub struct Builder<'mir> {
@@ -1072,6 +1098,13 @@ impl Driver {
                     Arm64Instr::PseudoParams(_) => {
                         b.abi.generate_prologue(&mut cursor, &stack_layout);
                     },
+                    Arm64Instr::PseudoLoadStack { size, is_signed, ref dest, location } => {
+                        let dest = dest.clone();
+                        b.abi.generate_stack_load(&mut cursor, &stack_layout, size, is_signed, dest, location);
+                    },
+                    Arm64Instr::PseudoStoreStack { size, src, location } => {
+                        b.abi.generate_stack_store(&mut cursor, &stack_layout, size, src, location);
+                    },
                     _ => {},
                 }
             }
@@ -1103,16 +1136,34 @@ impl Driver {
 
     #[display_adapter]
     pub fn display_arm64_lir_phys_register(&self, _func: &Function<Arm64Instr>, reg: PhysicalRegister, width: impl Into<RegisterWidth> + Copy + 'display_adapter_lifetime, f: &mut Formatter) {
-        match reg.class {
-            RegisterClass::Int => match width.into() {
-                RegisterWidth::W32 => write!(f, "w{}", reg.num),
-                RegisterWidth::W64 => write!(f, "x{}", reg.num),
-            },
-            RegisterClass::Float => match width.into() {
-                RegisterWidth::W32 => write!(f, "s{}", reg.num),
-                RegisterWidth::W64 => write!(f, "d{}", reg.num),
-            },
+        let width = width.into();
+        if reg == Arm64Reg::SP {
+            match width.into() {
+                RegisterWidth::W32 => write!(f, "wsp")?,
+                RegisterWidth::W64 => write!(f, "sp")?,
+            }
+        } else if reg == Arm64Reg::ZERO {
+            match width.into() {
+                RegisterWidth::W32 => write!(f, "wzr")?,
+                RegisterWidth::W64 => write!(f, "xzr")?,
+            }
+        } else if reg == Arm64Reg::FP && matches!(width, RegisterWidth::W64) {
+            write!(f, "fp")?;
+        } else if reg == Arm64Reg::LR && matches!(width, RegisterWidth::W64) {
+            write!(f, "lr")?;
+        } else {
+            match reg.class {
+                RegisterClass::Int => match width {
+                    RegisterWidth::W32 => write!(f, "w{}", reg.num)?,
+                    RegisterWidth::W64 => write!(f, "x{}", reg.num)?,
+                },
+                RegisterClass::Float => match width {
+                    RegisterWidth::W32 => write!(f, "s{}", reg.num)?,
+                    RegisterWidth::W64 => write!(f, "d{}", reg.num)?,
+                },
+            }
         }
+        Ok(())
     }
 
     #[display_adapter]
