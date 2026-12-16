@@ -454,7 +454,7 @@ impl Server {
 
             let file = src_map.add_file_in_memory(Url::parse(path_ref.as_str()).unwrap(), src).unwrap();
             **file_id_ref = Some(file);
-            let driver = Arc::new(Driver::new(src_map, Arch::default(), OperatingSystem::default(), false, CompilerMode::Dls));
+            let driver = Arc::new(Driver::new(src_map, Arch::default(), OperatingSystem::default(), false, CompilerMode::Dls, false));
             *DRIVER.write().unwrap() = driver.clone();
 
             driver.initialize_ast();
