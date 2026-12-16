@@ -1,8 +1,9 @@
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::thread::{self, ThreadId};
 use std::sync::{Mutex, LazyLock};
 use std::thread_local;
+use std::time::Duration;
 
 use crate::driver::DRIVER;
 use crate::interpreter::{Interpreter, Result as EvalResult, Value};
@@ -23,6 +24,7 @@ pub struct DirectCall {
 pub enum Response {
     Direct(EvalResult<Value>),
     CompilerTest { passed: bool },
+    CommunicationError,
 }
 
 pub enum MessageKind {
@@ -76,14 +78,14 @@ impl DvmServerCoordinator {
         Ok(DvmServerCoordinator { receiver, senders: Default::default() })
     }
 
-    fn run(mut self) -> ! {
+    fn run(mut self) {
         let (call_tx, call_rx) = mpsc::channel::<Call>();
         let (call_response_tx, call_response_rx) = mpsc::channel::<Response>();
         thread::spawn(move || {
             while let Ok(call) = call_rx.recv() {
                 let driver = DRIVER.read().unwrap().clone();
                 let mut interp = Interpreter::new(&driver);
-                let res = match call {
+                let res: Response = match call {
                     Call::Direct(call) => {
                         interp.clear();
                         let result = interp.call_direct(call.func_ref, call.arguments, call.generic_arguments);
@@ -99,10 +101,15 @@ impl DvmServerCoordinator {
             }
         });
         loop {
-            let Ok(message) = self.receiver.recv() else { continue; };
+            let Ok(message) = self.receiver.recv() else {
+                break;
+            };
+
             match message.kind {
                 MessageKind::Call(call) => {
-                    call_tx.send(call).unwrap();
+                    if call_tx.send(call).is_err() {
+                        break;
+                    }
 
                     self.wait_for_response(&call_response_rx, message.id);
                 },
@@ -113,13 +120,25 @@ impl DvmServerCoordinator {
 
     fn wait_for_response(&mut self, call_response_rx: &mpsc::Receiver<Response>, id: ThreadId) {
         loop {
-            if let Ok(response) = call_response_rx.try_recv() {
-                self.senders[&id].send(response).unwrap();
-                return;
+            match call_response_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(response) => {
+                    self.senders[&id].send(response).unwrap();
+                    return;
+                },
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.senders[&id].send(Response::CommunicationError).unwrap();
+                    return;
+                },
+                Err(RecvTimeoutError::Timeout) => {},
             }
 
-            let Ok(message) = self.receiver.try_recv() else { continue; };
-            self.handle_message(message);
+            match self.receiver.try_recv() {
+                Ok(message) => {
+                    self.handle_message(message);
+                },
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => return,
+            }
         }
     }
 

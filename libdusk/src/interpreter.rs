@@ -904,10 +904,11 @@ impl Driver {
     }
     pub fn call(&self, func_ref: FunctionRef, arguments: Vec<Value>, generic_arguments: Vec<Type>) -> Result<Value> {
         let response = dvm::send_message(MessageKind::Call(Call::Direct(DirectCall { func_ref, arguments, generic_arguments }))).unwrap();
-        let dvm::Response::Direct(result) = response else {
-            panic!("incorrect response type");
-        };
-        result
+        match response {
+            dvm::Response::Direct(result) => result,
+            dvm::Response::CommunicationError => Err(EvalError),
+            _ => panic!("incorrect response type"),
+        }
     }
     pub fn compiler_test_call(&self, test_case: &CompilerTestCase) -> bool {
         let response = dvm::send_message(
@@ -915,10 +916,11 @@ impl Driver {
                 Call::CompilerTest(test_case.clone())
             )
         ).unwrap();
-        let dvm::Response::CompilerTest { passed } = response else {
-            panic!("incorrect response type");
-        };
-        passed
+        match response {
+            dvm::Response::CompilerTest { passed } => passed,
+            dvm::Response::CommunicationError => false,
+            _ => panic!("incorrect response type"),
+        }
     }
 }
 
