@@ -1,21 +1,13 @@
-use arbitrary_int::u12;
-
 use crate::backend::Backend;
 use crate::backend::arm64::*;
 use crate::driver::Driver;
-use crate::index_vec::IndexVec;
 use crate::lir;
 use crate::lir::Function;
-use crate::lir::arm64::IntWidth;
-use crate::lir::arm64::PairAccessOffsetImmediate;
 use crate::lir::arm64::Arm64Instr;
-use crate::lir::arm64::RetOperand;
 use crate::lir::cursor::Cursor as _;
-use crate::lir::func::LirInstr;
-use crate::lir::func::FrameSlotId;
 use crate::mir::FuncId;
 use crate::linker::exe::*;
-use crate::target::{Arch, OperatingSystem};
+use crate::target::Arch;
 
 pub struct Arm64Backend;
 
