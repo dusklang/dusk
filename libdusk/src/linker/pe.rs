@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::ffi::{CStr, CString};
 use std::mem;
+use std::time::SystemTime;
 
 use bitflags::bitflags;
 
@@ -19,6 +20,7 @@ use dusk_proc_macros::{ByteSwap, ByteSwapBitflags};
 
 use crate::linker::byte_swap::*;
 
+define_index_type!(struct SectionId = u32;);
 
 #[derive(Copy, Clone)]
 #[allow(unused)]
@@ -96,9 +98,9 @@ pub enum Subsystem {
 }
 
 bitflags! {
-    // Deprecated fields are included but commented out
     #[derive(ByteSwapBitflags, Clone, Copy)]
     pub struct DllCharacteristics: u16 {
+        const HIGH_ENTROPY_VA = 0x0020;
         const DYNAMIC_BASE = 0x0040;
         const NX_COMPAT = 0x0100;
         const APPCONTAINER = 0x1000;
@@ -109,7 +111,7 @@ bitflags! {
 
 
 #[repr(C)]
-#[derive(Clone, Copy, ByteSwap)]
+#[derive(Clone, Copy, ByteSwap, Default)]
 pub struct ImageDataDirectory {
     pub virtual_address: u32,
     pub size: u32,
@@ -278,14 +280,32 @@ impl Pe32PlusImportLookupTableEntry {
 struct SectionRef {
     rva: usize,
     address: usize,
+    section: SectionId,
+}
+
+#[derive(Copy, Clone)]
+struct Section {
     name: [u8; 8],
     characteristics: SectionCharacteristics,
+    header: Ref<SectionHeader>,
+}
+
+impl Default for SectionId {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 #[derive(Default)]
 pub struct PELinker {
     buf: Buffer,
-    num_sections: usize,
+    sections: IndexVec<SectionId, Section>,
+    next_section: SectionId,
+    is_in_section: bool,
+
+    size_of_code: usize,
+    size_of_initialized_data: usize,
+    size_of_uninitialized_data: usize,
 }
 
 impl PELinker {
@@ -301,29 +321,6 @@ impl Linker for PELinker {
     fn write(&mut self, d: &Driver, main_function_index: FuncId, backend: &mut dyn AnyBackend, dest: &mut dyn Write) -> io::Result<()> {
         let mut exe = PEExe::new();
 
-        self.buf.push(*b"MZ");
-        self.buf.pad_with_zeroes(0x3a);
-        let signature_offset = self.buf.pos() as u32 + 4;
-        self.buf.push(signature_offset);
-        self.buf.push(*b"PE\0\0");
-
-        let coff_header = self.buf.alloc::<CoffHeader>();
-        let optional_header = self.buf.alloc::<Pe32PlusOptionalHeader>();
-        let text_header = self.buf.alloc::<SectionHeader>();
-        let rdata_header = self.buf.alloc::<SectionHeader>();
-        let idata_header = self.buf.alloc::<SectionHeader>();
-
-        self.buf.pad_to_next_boundary(FILE_ALIGNMENT);
-
-        let size_of_headers = self.buf.pos();
-
-        let base_of_code = 0x1000;
-        self.buf.jump_to_rva(base_of_code);
-
-        let text_section = self.begin_section(b".text\0\0\0", SectionCharacteristics::CNT_CODE | SectionCharacteristics::MEM_EXECUTE | SectionCharacteristics::MEM_READ);
-
-        let address_of_text_section = self.buf.rva();
-
         let mut main_func = None;
         for func_index in d.mir.functions.indices() {
             let is_main = func_index == main_function_index;
@@ -336,16 +333,60 @@ impl Linker for PELinker {
 
         let exe_code_layout = exe.code.perform_layout();
 
+        self.buf.push(*b"MZ");
+        self.buf.pad_with_zeroes(0x3a);
+        let signature_offset = self.buf.pos() as u32 + 4;
+        self.buf.push(signature_offset);
+        self.buf.push(*b"PE\0\0");
+
+        let coff_header = self.buf.alloc::<CoffHeader>();
+        let optional_header = self.buf.alloc::<Pe32PlusOptionalHeader>();
+
+        let text_section = self.alloc_section(
+            b".text\0\0\0",
+            SectionCharacteristics::CNT_CODE | SectionCharacteristics::MEM_EXECUTE | SectionCharacteristics::MEM_READ
+        );
+        let rdata_section = (!exe.cstrings.is_empty()).then(||
+            self.alloc_section(
+                b".rdata\0\0",
+                SectionCharacteristics::CNT_INITIALIZED_DATA | SectionCharacteristics::MEM_READ,
+            )
+        );
+        let idata_section = (!exe.procs.is_empty()).then(||
+            self.alloc_section(
+                b".idata\0\0",
+                SectionCharacteristics::CNT_INITIALIZED_DATA | SectionCharacteristics::MEM_READ | SectionCharacteristics::MEM_WRITE,
+            )
+        );
+
+        self.buf.pad_to_next_boundary(FILE_ALIGNMENT);
+
+        let size_of_headers = self.buf.pos();
+
+        let base_of_code = 0x1000;
+        self.buf.jump_to_rva(base_of_code);
+
+        let text_section = self.begin_section(text_section);
+
+        let address_of_text_section = self.buf.rva();
+
         let address_of_entry_point = address_of_text_section + exe_code_layout.func_offset(main_func);
         self.buf.pad_with_zeroes(exe_code_layout.len());
 
-        let size_of_code = self.end_section(text_section, text_header);
+        self.end_section(text_section);
 
-        let rdata_section = self.begin_section(b".rdata\0\0", SectionCharacteristics::MEM_READ);
-        self.buf.extend(&exe.cstrings);
-        self.end_section(rdata_section, rdata_header);
+        let rdata_section = rdata_section.map(|rdata_section| {
+            let rdata_section = self.begin_section(rdata_section);
+            self.buf.extend(&exe.cstrings);
+            self.end_section(rdata_section);
 
-        let (import_table, dll_import_info) = self.write_idata(&exe, idata_header);
+            rdata_section
+        });
+
+        let (import_table, import_address_table, dll_import_info) = self.write_idata(&exe, idata_section);
+
+        assert_eq!(self.next_section, self.sections.next_idx(), "internal linker error: incorrect number of PE32+ sections written");
+        assert!(!self.is_in_section, "internal linker error: final PE32+ section was not ended");
 
         // This is done so that size_of_image below will be aligned to the section_alignment
         self.buf.pad_rva_to_next_boundary(SECTION_ALIGNMENT);
@@ -355,68 +396,75 @@ impl Linker for PELinker {
             Arch::X86_64 => Machine::Amd64,
             Arch::Dex => unimplemented!(),
         };
+
+        let time_date_stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH).unwrap()
+            .as_secs().try_into().unwrap();
+
         self.buf.get_mut(coff_header).set(
             CoffHeader {
                 machine: machine as u16,
-                number_of_sections: self.num_sections as u16,
-                time_date_stamp: 0, // should be set to a meaningful timestamp, I guess
-                pointer_to_symbol_table: 0xfaceface,
-                number_of_symbols: 0xfaceface,
+                number_of_sections: self.sections.len().try_into().unwrap(),
+                time_date_stamp,
+                pointer_to_symbol_table: 0,
+                number_of_symbols: 0,
                 size_of_optional_header: size_of::<Pe32PlusOptionalHeader>() as u16,
                 characteristics: Characteristics::EXECUTABLE_IMAGE | Characteristics::LARGE_ADDRESS_AWARE,
             }
         );
 
+        let subsystem = Subsystem::WindowsCui;
+        let dll_characteristics = DllCharacteristics::NX_COMPAT | DllCharacteristics::DYNAMIC_BASE | DllCharacteristics::HIGH_ENTROPY_VA | DllCharacteristics::TERMINAL_SERVER_AWARE;
         let size_of_image = self.buf.rva() as u32;
         self.buf.get_mut(optional_header).set(
             Pe32PlusOptionalHeader {
                 magic: 0x20B,
-                major_linker_version: 0xfa,
-                minor_linker_version: 0xfa,
-                size_of_code: size_of_code as u32,
-                size_of_initialized_data: 0xfaceface,
-                size_of_uninitialized_data: 0xfaceface,
+                major_linker_version: 0,
+                minor_linker_version: 0,
+                size_of_code: self.size_of_code.try_into().unwrap(),
+                size_of_initialized_data: self.size_of_initialized_data.try_into().unwrap(),
+                size_of_uninitialized_data: self.size_of_uninitialized_data.try_into().unwrap(),
                 address_of_entry_point: address_of_entry_point as u32,
                 base_of_code: base_of_code as u32,
 
                 image_base: 0x0000000140000000,
                 section_alignment: SECTION_ALIGNMENT as u32,
                 file_alignment: FILE_ALIGNMENT as u32,
-                major_operating_system_version: 0xface,
-                minor_operating_system_version: 0xface,
-                major_image_version: 0xface,
-                minor_image_version: 0xface,
-                major_subsystem_version: 5,
+                major_operating_system_version: 6,
+                minor_operating_system_version: 0,
+                major_image_version: 0,
+                minor_image_version: 0,
+                major_subsystem_version: 6,
                 minor_subsystem_version: 0,
-                win32_version_value: 0xfaceface,
+                win32_version_value: 0,
                 size_of_image,
                 size_of_headers: size_of_headers as u32,
-                check_sum: 0xfaceface,
-                subsystem: Subsystem::WindowsCui as u16,
-                dll_characteristics: DllCharacteristics::NX_COMPAT.bits() | DllCharacteristics::DYNAMIC_BASE.bits(),
-                size_of_stack_reserve: 0x00ceface,
-                size_of_stack_commit: 0x00ceface,
-                size_of_heap_reserve: 0x00ceface,
-                size_of_heap_commit: 0x00ceface,
-                loader_flags: 0xfaceface,
+                check_sum: 0,
+                subsystem: subsystem as u16,
+                dll_characteristics: dll_characteristics.bits(),
+                size_of_stack_reserve: 0x0010_0000,
+                size_of_stack_commit:  0x0000_1000,
+                size_of_heap_reserve:  0x0010_0000,
+                size_of_heap_commit:   0x0000_1000,
+                loader_flags: 0,
                 number_of_rva_and_sizes: 16,
 
-                export_table: ImageDataDirectory { virtual_address: 0, size: 0 },
+                export_table: ImageDataDirectory::default(),
                 import_table,
-                resource_table: ImageDataDirectory { virtual_address: 0, size: 0 },
-                exception_table: ImageDataDirectory { virtual_address: 0, size: 0 },
-                certificate_table: ImageDataDirectory { virtual_address: 0, size: 0 },
-                base_relocation_table: ImageDataDirectory { virtual_address: 0, size: 0 },
-                debug_directory: ImageDataDirectory { virtual_address: 0, size: 0 },
-                architecture_specific_data: ImageDataDirectory { virtual_address: 0, size: 0 },
-                global_ptr: ImageDataDirectory { virtual_address: 0, size: 0 },
-                tls_table: ImageDataDirectory { virtual_address: 0, size: 0 },
-                load_config_table: ImageDataDirectory { virtual_address: 0, size: 0 },
-                bound_import_table: ImageDataDirectory { virtual_address: 0, size: 0 },
-                import_address_table: ImageDataDirectory { virtual_address: 0, size: 0 },
-                delay_import_descriptor: ImageDataDirectory { virtual_address: 0, size: 0 },
-                clr_runtime_header: ImageDataDirectory { virtual_address: 0, size: 0 },
-                reserved: ImageDataDirectory { virtual_address: 0, size: 0 },
+                resource_table: ImageDataDirectory::default(),
+                exception_table: ImageDataDirectory::default(),
+                certificate_table: ImageDataDirectory::default(),
+                base_relocation_table: ImageDataDirectory::default(),
+                debug_directory: ImageDataDirectory::default(),
+                architecture_specific_data: ImageDataDirectory::default(),
+                global_ptr: ImageDataDirectory::default(),
+                tls_table: ImageDataDirectory::default(),
+                load_config_table: ImageDataDirectory::default(),
+                bound_import_table: ImageDataDirectory::default(),
+                import_address_table,
+                delay_import_descriptor: ImageDataDirectory::default(),
+                clr_runtime_header: ImageDataDirectory::default(),
+                reserved: ImageDataDirectory::default(),
             }
         );
 
@@ -429,6 +477,7 @@ impl Linker for PELinker {
                     (dll_import_info[dll].address_entries[index].rva, Indirection::Direct)
                 },
                 PEFixupTarget::RDataSectionOffset(offset) => {
+                    let rdata_section = rdata_section.expect("reference to .rdata section created, despite no .rdata section existing");
                     (rdata_section.rva + offset, Indirection::Indirect)
                 },
                 PEFixupTarget::DuskFunc(func) => {
@@ -454,8 +503,12 @@ struct DllImportInfo {
 }
 
 impl PELinker {
-    fn write_idata(&mut self, exe: &PEExe, idata_header: Ref<SectionHeader>) -> (ImageDataDirectory, IndexVec<DynLibId, DllImportInfo>) {
-        let idata_section = self.begin_section(b".idata\0\0", SectionCharacteristics::MEM_READ);
+    fn write_idata(&mut self, exe: &PEExe, idata_section: Option<SectionId>) -> (ImageDataDirectory, ImageDataDirectory, IndexVec<DynLibId, DllImportInfo>) {
+        let Some(idata_section) = idata_section else {
+            return Default::default();
+        };
+
+        let idata_section = self.begin_section(idata_section);
 
         let import_table_rva = self.buf.rva();
 
@@ -472,6 +525,8 @@ impl PELinker {
             .collect();
         self.buf.push(ImportDirectoryTableEntry::null());
 
+        let import_table_size = self.buf.rva() - import_table_rva;
+
         self.buf.pad_both_to_next_boundary(8);
         for (dll, info) in exe.dll_imports.iter().zip(&mut dll_import_info) {
             // Lookup table
@@ -483,6 +538,8 @@ impl PELinker {
         }
 
         self.buf.pad_both_to_next_boundary(8);
+
+        let import_address_table_rva = self.buf.rva();
         for (dll, info) in exe.dll_imports.iter().zip(&mut dll_import_info) {
             // Address table
             info.address_table_rva = self.buf.rva() as u32;
@@ -491,6 +548,7 @@ impl PELinker {
             }
             self.buf.push(Pe32PlusImportLookupTableEntry::null());
         }
+        let import_address_table_size = self.buf.rva() - import_address_table_rva;
 
         for (dll, info) in exe.dll_imports.iter().zip(&mut dll_import_info) {
             for proc in &dll.procs {
@@ -501,8 +559,6 @@ impl PELinker {
                 info.hont_rvas.push(rva);
             }
         }
-
-        let import_table_size = self.buf.rva() - import_table_rva;
 
         for (dll, info) in exe.dll_imports.iter().zip(&dll_import_info) {
             let name_rva = self.buf.rva() as u32;
@@ -527,14 +583,19 @@ impl PELinker {
             }
         }
 
-        self.end_section(idata_section, idata_header);
+        self.end_section(idata_section);
 
-        let dir = ImageDataDirectory {
-            virtual_address: import_table_rva as u32,
-            size: import_table_size as u32,
+        let import_table_dir = ImageDataDirectory {
+            virtual_address: import_table_rva.try_into().unwrap(),
+            size: import_table_size.try_into().unwrap(),
         };
 
-        (dir, dll_import_info)
+        let import_address_table_dir = ImageDataDirectory {
+            virtual_address: import_address_table_rva.try_into().unwrap(),
+            size: import_address_table_size.try_into().unwrap(),
+        };
+
+        (import_table_dir, import_address_table_dir, dll_import_info)
     }
 
     fn push_pe_ascii_string(&mut self, val: &str) {
@@ -544,29 +605,59 @@ impl PELinker {
         }
     }
 
-    fn begin_section(&mut self, name: &[u8; 8], characteristics: SectionCharacteristics) -> SectionRef {
+    fn alloc_section(&mut self, name: &[u8; 8], characteristics: SectionCharacteristics) -> SectionId {
+        let header = self.buf.alloc::<SectionHeader>();
+        self.sections.push(
+            Section {
+                name: *name,
+                characteristics,
+                header,
+            }
+        )
+    }
+
+    fn begin_section(&mut self, section: SectionId) -> SectionRef {
+        assert_eq!(section, self.next_section, "internal linker error: trying to begin PE32+ sections out of order");
+        assert!(!self.is_in_section, "internal linker error: trying to begin a PE32+ section before ending the last one");
+
+        self.next_section += 1;
+        self.is_in_section = true;
+
         self.buf.pad_to_next_boundary(FILE_ALIGNMENT);
         self.buf.pad_rva_to_next_boundary(SECTION_ALIGNMENT);
 
         SectionRef {
             rva: self.buf.rva(),
             address: self.buf.pos(),
-            name: *name,
-            characteristics,
+            section,
         }
     }
 
     // Returns the size
-    fn end_section(&mut self, section_ref: SectionRef, header_ref: Ref<SectionHeader>) -> usize {
+    fn end_section(&mut self, section_ref: SectionRef) -> usize {
+        assert_eq!(self.next_section, section_ref.section + 1, "internal linker error: trying to end PE32+ sections out of order");
+        assert!(self.is_in_section, "internal linker error: trying to end a PE32+ section before beginning one");
+        self.is_in_section = false;
+
         let virtual_size = self.buf.rva() - section_ref.rva;
         self.buf.pad_to_next_boundary(FILE_ALIGNMENT);
         let size_of_raw_data = self.buf.pos() - section_ref.address;
 
-        self.num_sections += 1;
+        let section = &self.sections[section_ref.section];
 
-        self.buf.get_mut(header_ref).set(
+        if section.characteristics.contains(SectionCharacteristics::CNT_CODE) {
+            self.size_of_code += size_of_raw_data;
+        }
+        if section.characteristics.contains(SectionCharacteristics::CNT_INITIALIZED_DATA) {
+            self.size_of_initialized_data += size_of_raw_data;
+        }
+        if section.characteristics.contains(SectionCharacteristics::CNT_UNINITIALIZED_DATA) {
+            self.size_of_uninitialized_data += virtual_size.next_multiple_of(FILE_ALIGNMENT);
+        }
+
+        self.buf.get_mut(section.header).set(
             SectionHeader {
-                name: section_ref.name,
+                name: section.name,
                 virtual_size: virtual_size as u32,
                 virtual_address: section_ref.rva as u32,
                 size_of_raw_data: size_of_raw_data as u32,
@@ -575,7 +666,7 @@ impl PELinker {
                 pointer_to_line_numbers: 0,
                 number_of_relocations: 0,
                 number_of_line_numbers: 0,
-                characteristics: section_ref.characteristics,
+                characteristics: section.characteristics,
             }
         );
 
