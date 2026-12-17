@@ -69,7 +69,7 @@ io :: mod {
         length :: str.len(msg as u8*) as windows.DWORD
         while total_printed < length {
             printed := 0 as windows.DWORD
-            succ :: windows.kernel32.WriteConsoleA(stdout, (msg as usize + total_printed) as void*, length - total_printed, &mut printed, windows.NULL())
+            succ :: windows.kernel32.WriteConsoleA(stdout, (msg as usize + total_printed as usize) as void*, length - total_printed, &mut printed, windows.NULL())
             if succ == 0 { return }
 
             total_printed = total_printed + printed
