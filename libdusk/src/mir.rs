@@ -19,7 +19,7 @@ use crate::pattern_matching::{SwitchDecisionNode, SwitchDecisionValue, SwitchScr
 use crate::source_info::SourceRange;
 
 use crate::internal_types::InternalField;
-use crate::ast::{self, Attribute, CompilerTestCondition, DeclId, DeclRefId, EnumId, Expr, ExprId, ExternFunctionRef, ExternModId, GenericParamId, ImperScopeId, Item, IntrinsicId, LegacyIntrinsic, LoopId, NewNamespaceId, PatternMatchingContextId, ScopedItem, StoredDeclId, StructId, VOID_TYPE};
+use crate::ast::{self, Attribute, CompilerTestCondition, DeclId, DeclRefId, EnumId, Expr, ExprId, ExternFunctionRef, ExternModId, GenericCtx, GenericCtxId, GenericParamId, ImperScopeId, IntrinsicId, Item, LegacyIntrinsic, LoopId, NewNamespaceId, PatternMatchingContextId, ScopedItem, StoredDeclId, StructId, VOID_TYPE};
 use crate::ty::{EnumType, FloatWidth, FunctionType, LegacyInternalType, StructType, Type};
 use crate::driver::Driver;
 use crate::typechecker as tc;
@@ -28,7 +28,6 @@ use tc::CastMethod;
 use crate::index_vec::*;
 use crate::source_info::ToSourceRange;
 use crate::error::Error;
-use crate::interpreter::EvalError;
 
 pub mod cursor;
 
@@ -219,6 +218,7 @@ pub struct Function {
     pub decl: Option<DeclId>,
     pub generic_params: Range<GenericParamId>,
     pub generic_param_values: HashMap<GenericParamId, ValueId>,
+    pub generic_ctx_id: Option<GenericCtxId>,
     pub is_comptime: bool,
 
     // The set of instructions that failed to be const-eval'ed (e.g., due to a panic)
@@ -250,6 +250,7 @@ impl Default for Function {
             decl: Default::default(),
             generic_params: empty_range(),
             generic_param_values: Default::default(),
+            generic_ctx_id: None,
             value_namespace: Default::default(),
             is_comptime: Default::default(),
             poisoned_instrs: Default::default(),
@@ -1327,7 +1328,7 @@ impl Driver {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 enum FunctionBody<'func> {
     Scope { scope: ImperScopeId, decl: DeclId },
     Expr(ExprId),
@@ -1398,11 +1399,37 @@ impl Driver {
             entry.params.push(param_value);
         }
 
+        // Visit generic context to create values for all generic parameters in scope (not just
+        // the generic parameters declared directly on this function).
+        let generic_ctx_id = match body {
+            FunctionBody::ConstantInstruction { .. } => None,
+            FunctionBody::Expr(expr) => Some(ef!(expr.generic_ctx_id)),
+            FunctionBody::Scope { decl, .. } => Some(df!(decl.generic_ctx_id)),
+        };
+
         let mut generic_param_values = HashMap::new();
-        for generic_param in range_iter(generic_params.clone()) {
-            let generic_param_value = Value::new(Type::Ty, ValueKind::GenericParameter(generic_param));
-            let generic_param_value = values.push(generic_param_value);
-            generic_param_values.insert(generic_param, generic_param_value);
+        if let Some(generic_ctx_id) = generic_ctx_id {
+            let mut first = true;
+            let mut found_generic_params = false;
+            self.visit_generic_ctx(generic_ctx_id, |generic_ctx| {
+                match *generic_ctx {
+                    GenericCtx::Decl { ref parameters, .. } => {
+                        if first && *parameters == generic_params {
+                            found_generic_params = true;
+                        }
+                        for generic_param in range_iter(parameters.clone()) {
+                            let generic_param_value = Value::new(Type::Ty, ValueKind::GenericParameter(generic_param));
+                            let generic_param_value = values.push(generic_param_value);
+                            generic_param_values.insert(generic_param, generic_param_value);
+                        }
+                    },
+                    GenericCtx::DeclRef { .. } | GenericCtx::Blank => {},
+                }
+                first = false;
+                true
+            });
+
+            assert!(generic_params.is_empty() || found_generic_params, "internal compiler error: did not find generic parameters in generic context chain");
         }
 
         let core = Function {
@@ -1418,6 +1445,7 @@ impl Driver {
             value_namespace,
             generic_params,
             generic_param_values,
+            generic_ctx_id,
             decl: if let FunctionBody::Scope { decl, .. } = body {
                 Some(decl)
             } else {
@@ -2218,7 +2246,7 @@ impl Driver {
                 DeclRef::Value(param_value.direct())
             },
             Decl::GenericParam(param) => {
-                debug_assert!(b.func.generic_params.contains(&param));
+                debug_assert!(self.lookup_generic_param_in_ctx(param, ef!(expr.generic_ctx_id)));
                 DeclRef::Value(b.func.generic_param_values[&param].direct())
             },
             Decl::LegacyIntrinsic(intr, ref ty) => {

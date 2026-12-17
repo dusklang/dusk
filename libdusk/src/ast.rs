@@ -1468,6 +1468,36 @@ impl Driver {
                 .adding_primary_range(range, "only valid inside a `for` or `while` loop")
         )
     }
+    pub fn visit_generic_ctx(&self, mut generic_ctx_id: GenericCtxId, mut visitor: impl FnMut(&GenericCtx) -> bool) {
+        let ms = self.mutable_state.try_read().unwrap();
+        loop {
+            let generic_ctx = &ms.ast.generic_ctxs[generic_ctx_id];
+            if !visitor(generic_ctx) {
+                break;
+            }
+            generic_ctx_id = match *generic_ctx {
+                GenericCtx::Blank => break,
+                GenericCtx::Decl { parent, .. } | GenericCtx::DeclRef { parent, .. } => parent,
+            };
+        }
+    }
+    pub fn lookup_generic_param_in_ctx(&self, generic_param: GenericParamId, generic_ctx_id: GenericCtxId) -> bool {
+        let mut found_target = false;
+        self.visit_generic_ctx(generic_ctx_id, |generic_ctx| {
+            match generic_ctx {
+                GenericCtx::Blank | GenericCtx::DeclRef { .. } => true,
+                GenericCtx::Decl { parameters, .. } => {
+                    if parameters.contains(&generic_param) {
+                        found_target = true;
+                        false
+                    } else {
+                        true
+                    }
+                },
+            }
+        });
+        found_target
+    }
 }
 
 impl Builder<'_> {

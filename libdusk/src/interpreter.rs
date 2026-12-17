@@ -22,7 +22,7 @@ use crate::util::{nearest_multiple_of_16, nearest_multiple_of_8};
 
 use crate::interpreter::driver_rpc::DriverRpc;
 use crate::target::Arch;
-use crate::ast::{CompilerTestCondition, EnumId, ExternFunctionRef, ExternModId, GenericParamId, LegacyIntrinsic, NewNamespaceId};
+use crate::ast::{CompilerTestCondition, EnumId, ExternFunctionRef, ExternModId, GenericCtx, GenericParamId, LegacyIntrinsic, NewNamespaceId};
 use crate::dvm::{self, Call, DirectCall, MessageKind};
 use crate::mir::{BlockId, CallKind, CompilerTestCase, Const, ExternFunction, FuncId, Function, InstrId, InstrKind, JumpTarget, StaticId, TerminatorKind, VOID_VALUE, ValueId};
 use crate::ty::{EnumType, FloatWidth, FunctionType, IntWidth, LegacyInternalType, QualType, StructType, Type};
@@ -457,12 +457,12 @@ pub struct StackFrame {
     block: BlockId,
     pc: ProgramCounter,
     results: HashMap<ValueId, Value>,
-    generic_ctx: HashMap<GenericParamId, Type>,
+    generic_assignments: HashMap<GenericParamId, Type>,
 }
 
-fn canonicalize_type(ty: &Type, generic_ctx: &HashMap<GenericParamId, Type>) -> Type {
+fn canonicalize_type(ty: &Type, generic_assignments: &HashMap<GenericParamId, Type>) -> Type {
     match ty {
-        Type::GenericParam(id) => if let Some(result) = generic_ctx.get(id) {
+        Type::GenericParam(id) => if let Some(result) = generic_assignments.get(id) {
             result.clone()
         } else {
             ty.clone()
@@ -470,25 +470,25 @@ fn canonicalize_type(ty: &Type, generic_ctx: &HashMap<GenericParamId, Type>) -> 
         Type::TypeVar(_) => panic!("shouldn't be possible"),
         Type::Pointer(pointee) =>
             Type::Pointer(
-                Box::new(QualType { ty: canonicalize_type(&pointee.ty, generic_ctx), is_mut: pointee.is_mut })
+                Box::new(QualType { ty: canonicalize_type(&pointee.ty, generic_assignments), is_mut: pointee.is_mut })
             ),
         &Type::Function(FunctionType { ref param_tys, has_c_variadic_param, ref return_ty }) =>
             Type::Function(
                 FunctionType {
-                    param_tys: param_tys.iter().map(|ty| canonicalize_type(ty, generic_ctx)).collect(),
+                    param_tys: param_tys.iter().map(|ty| canonicalize_type(ty, generic_assignments)).collect(),
                     has_c_variadic_param,
-                    return_ty: Box::new(canonicalize_type(return_ty, generic_ctx)),
+                    return_ty: Box::new(canonicalize_type(return_ty, generic_assignments)),
                 }
             ),
         &Type::Struct(StructType { ref field_tys, identity }) => Type::Struct(
             StructType {
-                field_tys: field_tys.iter().map(|ty| canonicalize_type(ty, generic_ctx)).collect(),
+                field_tys: field_tys.iter().map(|ty| canonicalize_type(ty, generic_assignments)).collect(),
                 identity,
             }
         ),
         &Type::Enum(EnumType { ref payload_tys, identity }) => Type::Enum(
             EnumType {
-                payload_tys: payload_tys.iter().map(|ty| canonicalize_type(ty, generic_ctx)).collect(),
+                payload_tys: payload_tys.iter().map(|ty| canonicalize_type(ty, generic_assignments)).collect(),
                 identity,
             }
         ),
@@ -498,7 +498,7 @@ fn canonicalize_type(ty: &Type, generic_ctx: &HashMap<GenericParamId, Type>) -> 
 
 impl StackFrame {
     fn canonicalize_type(&self, ty: &Type) -> Type {
-        canonicalize_type(ty, &self.generic_ctx)
+        canonicalize_type(ty, &self.generic_assignments)
     }
 
     fn get_val(&self, value: ValueId) -> &Value {
@@ -850,23 +850,49 @@ impl Interpreter<'_> {
             results.insert(param, arg);
         }
 
-        let mut generic_ctx = HashMap::new();
+        let mut generic_assignments = HashMap::new();
         assert_eq!(func.generic_params.end - func.generic_params.start, generic_arguments.len());
         for (generic_param, ty) in range_iter(func.generic_params.clone()).zip(generic_arguments.clone()) {
-            generic_ctx.insert(generic_param, ty);
+            generic_assignments.insert(generic_param, ty);
         }
 
         for (generic_param, ty) in range_iter(func.generic_params.clone()).zip(generic_arguments) {
-            let ty = canonicalize_type(&ty, &generic_ctx);
+            let ty = canonicalize_type(&ty, &generic_assignments);
             let generic_param_value = func.generic_param_values[&generic_param];
             results.insert(generic_param_value, Value::from_new_internal(ty, self.driver));
+        }
+
+        // Visit the generic context chain to assign Type::GenericParam to all generic parameters in scope that are not directly declared by this function.
+        // Code example:
+        //     fn generic_func<|T|>(param: T) {
+        //         value: T = param
+        //     }
+        // The variable `value`'s explicit type expression will get compiled to its own MIR function which will then get interpreted. That MIR function
+        // will not have any generic parameters, nor will it receive any generic arguments for, e.g., the type parameter `T . Nevertheless, that
+        // function needs to be able to refer to the generic parameter `T` generically. This is what enables that.
+        if let Some(generic_ctx_id) = func.generic_ctx_id {
+            self.driver.visit_generic_ctx(generic_ctx_id, |generic_ctx| {
+                match *generic_ctx {
+                    GenericCtx::Decl { ref parameters, .. } => {
+                        for generic_param in range_iter(parameters.clone()) {
+                            let ty = Type::GenericParam(generic_param);
+                            generic_assignments.entry(generic_param).or_insert(ty.clone());
+
+                            let value = func.generic_param_values[&generic_param];
+                            results.entry(value).or_insert(Value::from_new_internal(ty, self.driver));
+                        }
+                    },
+                    GenericCtx::Blank | GenericCtx::DeclRef { .. } => {},
+                }
+                true
+            });
         }
 
         let new_frame = StackFrame {
             func: func_cache_id,
             block: entry_block_id,
             pc,
-            generic_ctx,
+            generic_assignments,
             results,
         };
         self.stack.push(new_frame);
