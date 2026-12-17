@@ -766,7 +766,8 @@ impl Driver {
 impl Driver {
     fn get_decl(&self, id: DeclId, tp: &dyn TypeProvider) -> Option<Decl> {
         if let Some(decl) = self.mir.decls.pin().get(&id) { return decl.clone(); }
-        let decl = match df!(id.ast) {
+        let decl = df!(id.ast).clone();
+        let decl = match decl {
             ast::Decl::Function { ref params, scope, ref generic_params, .. } => {
                 // Add placeholder function to reserve ID ahead of time
                 let params = params.clone();
@@ -779,7 +780,8 @@ impl Driver {
                 let name = self.mutable_state.try_read().unwrap().ast.names[id];
                 let mut is_comptime = false;
                 let mut compiler_test_cases = Vec::new();
-                if let Some(attrs) = self.mutable_state.try_read().unwrap().ast.decl_attributes.get(&id).cloned() {
+                let attrs = self.mutable_state.try_read().unwrap().ast.decl_attributes.get(&id).cloned();
+                if let Some(attrs) = attrs {
                     for attr in attrs {
                         match *self.get_ast(attr) {
                             Attribute::Comptime => is_comptime = true,
@@ -2167,18 +2169,14 @@ impl Driver {
         let terminal_expr = self.mutable_state.try_read().unwrap().ast.imper_scopes[scope].terminal_expr;
         self.build_expr(b, terminal_expr, ctx, tp)
     }
-}
 
-impl Driver {
     fn get_base(&self, id: DeclRefId) -> ExprId {
         match self.mutable_state.try_read().unwrap().ast.decl_refs[id].namespace {
             ast::Namespace::MemberRef { base_expr } => base_expr,
             _ => panic!("Expected member ref expression"),
         }
     }
-}
 
-impl Driver {
     fn get_callee_declref(&self, b: &mut FunctionBuilder, tp: &dyn TypeProvider, callee_id: ExprId) -> Option<DeclRef> {
         let ms = self.mutable_state.try_read().unwrap();
         let callee = ef!(@ms, &callee_id.ast);

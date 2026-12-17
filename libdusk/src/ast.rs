@@ -315,7 +315,7 @@ pub struct ParamList {
     pub has_c_variadic_param: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Decl {
     Function {
         param_tys: SmallVec<[ExprId; 2]>,
