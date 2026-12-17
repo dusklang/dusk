@@ -46,7 +46,9 @@ FIB_N :: print_and_return_fib("printing at compile time while compiling constant
 FIB :: print_and_return_fib("printing at compile time!\n", FIB_N)
 generated_string :: str.concat(str.concat("Hello, ", "world!"), " (from compile-time)\n")
 
-fn too_hype_for_types(a: i32, b: i32, c: i32) = a * b + c
+fn too_hype_for_types(a: i32, b: i32, c: i32): i32 {
+    a * b + c
+}
 
 fn take_a_type(T: type) {
     print_type(T)
@@ -155,21 +157,23 @@ fn read_file_common(path: u8*, platform: u8*) {
     print("!\n")
 }
 
-fn os_computer(): module = if os == OS_WINDOWS {
-    mod {
-        fn read_file(path: u8*) { read_file_common(path, "Windows") }
-    }
-} else if os == OS_MAC {
-    mod {
-        fn read_file(path: u8*) { read_file_common(path, "macOS") }
-    }
-} else if os == OS_LINUX {
-    mod {
-        fn read_file(path: u8*) { read_file_common(path, "Linux") }
-    }
-} else {
-    mod {
-        fn read_file(path: u8*) { read_file_common(path, "an unknown OS") }
+fn os_computer(): module {
+    if os == OS_WINDOWS {
+        mod {
+            fn read_file(path: u8*) { read_file_common(path, "Windows") }
+        }
+    } else if os == OS_MAC {
+        mod {
+            fn read_file(path: u8*) { read_file_common(path, "macOS") }
+        }
+    } else if os == OS_LINUX {
+        mod {
+            fn read_file(path: u8*) { read_file_common(path, "Linux") }
+        }
+    } else {
+        mod {
+            fn read_file(path: u8*) { read_file_common(path, "an unknown OS") }
+        }
     }
 }
 

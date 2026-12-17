@@ -240,9 +240,6 @@ macro_rules! declare_tp {
                 for decl in range_iter(decl_start..end) {
                     self.decl_types[decl].is_mut = d.mutable_state.try_read().unwrap().tir_builder.decls[decl].is_mut;
                 }
-                for (decl, ty) in self.decl_types.iter_mut_enumerated() {
-                    ty.is_mut = d.mutable_state.try_read().unwrap().tir_builder.decls[decl].is_mut;
-                }
             }
         }
 
