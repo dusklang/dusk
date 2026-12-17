@@ -603,7 +603,12 @@ impl Driver {
             let ty = ms.ast.explicit_tys[decl].expect("explicit return statements are not allowed in assigned functions (yet?)");
 
             let item = ms.ast.decl_to_items[decl];
-            let unit_id = sp.levels.item_to_units[&item];
+            let Some(&unit_id) = sp.levels.item_to_units.get(&item) else {
+                // It is possible for this decl to not have been assigned a unit yet. In that case, we should re-stage
+                // and revisit later.
+                ms.tir_builder.staged_ret_groups.insert(decl, exprs);
+                continue;
+            };
             let level = sp.levels.item_to_levels[&item];
             let unit = &mut sp.units[unit_id as usize];
             let decl_range = df!(@ms, decl.range);
