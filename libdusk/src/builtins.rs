@@ -171,8 +171,17 @@ impl Driver {
             Type::f32(), Type::f64(), Type::Bool
         ];
         let inout_types = types.clone().into_iter().map(|ty| ty.inout());
+        let pointer_tys = types.clone().into_iter()
+            .chain(std::iter::once(Type::Void))
+            .map(|ty| ty.ptr());
+        let mut_pointer_tys = types.clone().into_iter()
+            .chain(std::iter::once(Type::Void))
+            .map(|ty| ty.mut_ptr());
         let types: Vec<_> = types.iter().map(|ty| self.add_const_ty(b, ty.clone())).collect();
         let inout_types: Vec<_> = inout_types.map(|ty| self.add_const_ty(b, ty)).collect();
+
+        let pointer_tys: Vec<_> = pointer_tys.map(|ty| self.add_const_ty(b, ty.clone())).collect();
+        let mut_pointer_tys: Vec<_> = mut_pointer_tys.map(|ty| self.add_const_ty(b, ty.clone())).collect();
 
         let numerics = &types[0..12];
         let inout_numerics = &inout_types[0..12];
@@ -206,7 +215,7 @@ impl Driver {
             }
         }
         for &intr in &[Eq, NotEq] {
-            for &ty in &types {
+            for &ty in types.iter().chain(&pointer_tys).chain(&mut_pointer_tys) {
                 self.add_intrinsic(b, intr, smallvec![ty, ty], boool, true);
             }
         }
