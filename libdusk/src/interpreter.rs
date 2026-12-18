@@ -200,11 +200,11 @@ impl Value {
                 Value::Inline(buf)
             },
             Value::OwnedPointer(ref val) => {
-                let buf = SmallVec::from_slice(val);
+                let buf = SmallVec::from_slice(&val[..size]);
                 Value::Inline(buf)
             },
             Value::UnownedPointer(UnownedPointer { allocation, offset }) => unsafe {
-                let buf = SmallVec::from_slice(&allocation.as_ref().unwrap()[offset..]);
+                let buf = SmallVec::from_slice(&allocation.as_ref().unwrap()[offset..(offset+size)]);
                 Value::Inline(buf)
             },
             Value::Internal { ref val, indirection } => Value::Internal { val: val.clone(), indirection: indirection - 1 },

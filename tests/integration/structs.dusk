@@ -1,0 +1,22 @@
+MyStruct :: struct {
+    a: u32
+    b: u32
+}
+
+@compiler_test(success, MyStruct { a: 1, b: 1 })
+@compiler_test(success, MyStruct { a: 350, b: 350 })
+fn foo(value: MyStruct) {
+    core.assert(value.a == value.b)
+}
+
+@compiler_test(success, 1, 2)
+@compiler_test(success, 2345, 9876)
+fn struct_literal_and_field_access(a: u32, b: u32) {
+    value :: MyStruct {
+        a: a
+        b: b
+    }
+
+    core.assert(value.a == a)
+    core.assert(value.b == b)
+}
