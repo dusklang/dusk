@@ -1390,7 +1390,7 @@ impl Driver {
         panic!("calling native functions not yet supported on your platform");
     }
 
-    pub fn extern_call(&self, func_ref: ExternFunctionRef, mut args: Vec<Box<[u8]>>, arg_tys: Vec<Type>) -> Value {
+    pub fn extern_call(&self, func_ref: ExternFunctionRef, mut args: Vec<Box<[u8]>>, arg_tys: Vec<Type>) -> Result<Value> {
         let indirect_args: Vec<*mut u8> = args.iter_mut()
             .map(|arg| arg.as_mut_ptr())
             .collect();
@@ -1401,12 +1401,14 @@ impl Driver {
         // TODO: cache library and proc addresses (and thunks when possible)
         let dyn_lib = unsafe { open_dyn_lib(library.library_path.as_ptr()) };
         if dyn_lib.is_null() {
-            panic!("unable to load library {:?}", library.library_path);
+            self.diag.report_error(format!("unable to load library {:?}", library.library_path), library.library_path_range, "library declared here");
+            return Err(EvalError::ExternCall);
         }
         let func_name = CString::new(func.name.clone()).unwrap();
         let func_ptr = unsafe { get_dyn_lib_symbol(dyn_lib, func_name.as_ptr()) };
         if func_ptr.is_null() {
-            panic!("unable to load function {:?} from library {:?}", func_name, library.library_path);
+            self.diag.report_error(format!("unable to load function {:?} from library {:?}", func_name, library.library_path), func.name_range, "function declared here");
+            return Err(EvalError::ExternCall);
         }
         let func_address: i64 = func_ptr as i64;
 
@@ -1421,7 +1423,7 @@ impl Driver {
 
             free_dyn_lib(dyn_lib);
 
-            Value::Inline(return_val_storage)
+            Ok(Value::Inline(return_val_storage))
         }
     }
 }
@@ -1431,6 +1433,7 @@ pub enum EvalError {
     MirGeneration,
     Dvm,
     Interp,
+    ExternCall,
 }
 
 impl Interpreter<'_> {
@@ -1484,7 +1487,7 @@ impl Interpreter<'_> {
                             // TODO: cache library and proc addresses (and thunks when possible)
                             let base = unsafe { open_dyn_lib(library.library_path.as_ptr()) };
                             if base.is_null() {
-                                panic!("unable to load library {:?}", library.library_path);
+                                self.driver.diag.report_error(format!("unable to load library {:?}", library.library_path), library.library_path_range, "library declared here");
                             }
                             let mut objc_classes = Vec::new();
                             for class_name in &self.driver.mutable_state.try_read().unwrap().ast.extern_mods[extern_mod].objc_class_references {
@@ -1828,7 +1831,7 @@ impl Interpreter<'_> {
                     copied_args.push(frame.get_val(arg).as_bytes_without_driver().as_ref().to_owned().into_boxed_slice());
                     arg_tys.push(func.type_of_val(arg).clone());
                 }
-                self.driver.extern_call(callee, copied_args, arg_tys)
+                self.driver.extern_call(callee, copied_args, arg_tys)?
             },
             CallKind::Intrinsic { ref arguments, intr } => {
                 let arguments: Vec<&Value> = arguments.iter().map(|&arg| frame.get_val(arg)).collect();

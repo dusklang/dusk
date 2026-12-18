@@ -213,6 +213,7 @@ impl ExternMod {
 #[derive(Debug)]
 pub struct ExternFunction {
     pub name: String,
+    pub name_range: SourceRange,
     pub param_list: ParamList,
     pub return_ty: ExprId,
 }
@@ -1189,14 +1190,14 @@ impl Driver {
 
         id
     }
-    pub fn fn_prototype(&self, b: &Builder, name: Sym, param_list: ParamList, _param_ranges: SmallVec<[SourceRange; 2]>, return_ty: ExprId, range: SourceRange) -> DeclId {
+    pub fn fn_prototype(&self, b: &Builder, name: Sym, name_range: SourceRange, param_list: ParamList, _param_ranges: SmallVec<[SourceRange; 2]>, return_ty: ExprId, range: SourceRange) -> DeclId {
         let extern_func = match b.scope_stack.peek().unwrap() {
             ScopeState::Mod { extern_mod: Some(extern_mod), .. } => {
                 let funcs = &mut self.mutable_state.write().unwrap().ast.extern_mods[extern_mod].imported_functions;
                 let index = funcs.len();
                 let interner = self.interner.read().unwrap();
                 let name = interner.resolve(name).unwrap();
-                funcs.push(ExternFunction { name: name.to_string(), param_list: param_list.clone(), return_ty });
+                funcs.push(ExternFunction { name: name.to_string(), name_range, param_list: param_list.clone(), return_ty });
                 Some(
                     ExternFunctionRef {
                         extern_mod,

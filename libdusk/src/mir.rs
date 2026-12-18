@@ -301,12 +301,14 @@ pub struct Static {
 
 pub struct ExternMod {
     pub library_path: CString,
+    pub library_path_range: SourceRange,
     pub imported_functions: Vec<ExternFunction>,
 }
 
 #[derive(Debug)]
 pub struct ExternFunction {
     pub name: String,
+    pub name_range: SourceRange,
     pub ty: FunctionType,
 }
 
@@ -746,6 +748,7 @@ impl Driver {
             imported_functions.push(
                 ExternFunction {
                     name: func.name.clone(),
+                    name_range: func.name_range,
                     ty: FunctionType {
                         param_tys,
                         has_c_variadic_param: func.param_list.has_c_variadic_param,
@@ -754,10 +757,12 @@ impl Driver {
                 }
             );
         }
+
         extern_mods.insert(
             id,
             ExternMod {
                 library_path,
+                library_path_range: ef!(extern_mod.library_path.range),
                 imported_functions,
             },
         );

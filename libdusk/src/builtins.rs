@@ -61,6 +61,7 @@ impl Driver {
         let param_list = ParamList { param_tys: param_tys.clone(), has_c_variadic_param: func_builder.has_variadic_param };
         let func = ExternFunction {
             name: func_builder.name,
+            name_range: SourceRange::default(),
             param_list: param_list.clone(),
             return_ty: ret_ty,
         };

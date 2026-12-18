@@ -1811,7 +1811,7 @@ impl Driver {
                 self.check_for_fn_equal(p, b)?;
                 assert_eq!(generic_param_list.names.len(), 0, "generic parameters on a function prototype are not allowed");
                 drop(ns);
-                return Ok(self.fn_prototype(b, name, param_list, param_ranges, ast::VOID_TYPE, proto_range));
+                return Ok(self.fn_prototype(b, name, name_range, param_list, param_ranges, ast::VOID_TYPE, proto_range));
             },
         };
 
@@ -1829,7 +1829,7 @@ impl Driver {
             _ => {
                 self.check_for_fn_equal(p, b)?;
                 assert_eq!(generic_param_list.names.len(), 0, "generic parameters on a function prototype are not allowed");
-                self.fn_prototype(b, name, param_list, param_ranges, ty, proto_range)
+                self.fn_prototype(b, name, name_range, param_list, param_ranges, ty, proto_range)
             }
         };
         drop(generic_ctx); // explicitly pop generic ctx id from the stack
